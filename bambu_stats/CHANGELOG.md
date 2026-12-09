@@ -1,5 +1,116 @@
 # Changelog
 
+## 0.19.3 - 2026-12-09
+
+Výpadek zdroje hmotnosti se už nesmí tiše ztratit. Od 17. 11. do 9. 12. 2026 stály Pod Harfou odečty do
+Spoolmanu: FTP server tiskárny byl zaseknutý (na IP HA odpovídal nešifrovaně `421 There are too many
+connections`, klient to viděl jako `[SSL: WRONG_VERSION_NUMBER]` nebo timeout handshaku), cloud hmotnost
+z ha-bambulab nechodila od 10. 11. a cívky jsou bez RFID. 21 tisků skončilo se zdrojem `none`, add-on to psal
+jen jako INFO a `tools/check.py` končil „Vše v pořádku“. Bez změny schématu DB (stav zdroje je v lokální
+tabulce `meta`, `trays_start`/`trays_end` nesou navíc `tag_uid`). Číslo 0.19.3 je tímhle obsazené – nouzový
+rollback na kód 0.18.2 (větev `rollback-0.19.1`) by teď musel dostat číslo 0.19.4 nebo vyšší.
+Po aktualizaci add-onu nasadit znovu automatizace (`tools/deploy_automations.py`: alarm „collector neběží“
+hlídá i atribut `porucha_sberu` a nese důvod, nové hlášení „odečty filamentu stojí“).
+
+- **Zdraví zdroje 3MF.** Každé stažení 3MF se počítá jako úspěch nebo selhání a selhání se třídí:
+  zaseknutý FTP server (421 / `WRONG_VERSION_NUMBER` / timeout TLS handshaku – „FTP server tiskárny je
+  zaseknutý, pomůže restart tiskárny“), tiskárna neodpovídá, přihlášení odmítnuto (access code), jiná chyba
+  spojení, soubor na tiskárně není, soubor nejde přečíst. První selhání v sérii je WARNING, další nejvýš
+  jednou za hodinu (dřív jen INFO „3MF fetch selhal“). „Soubor není“ u běžícího tisku je dál jen INFO
+  (nahrává se až po startu) – selhání je to až na konci tisku, a ne u kalibrace ani u starého tisku
+  přepočítávaného dodatečně. Stav přežije restart add-onu.
+- **Atribut `zdroj_hmotnosti` u `collector_status`** (čte ho i stolní dashboard): `stav` (`ok` | `chyba` |
+  `neznamy`), `posledni_ok` a `posledni_chyba_cas` (ISO se zónou nebo null), `posledni_chyba` (text),
+  `chyb_po_sobe`, `bez_hmotnosti_po_sobe` – kolik posledních vlastních dokončených tisků po sobě skončilo bez
+  hmotnosti (po restartu se dopočítá z DB; řadu ukončí tisk s hmotností, `settled` nebo novější tisk druhé
+  lokality; systémové úlohy a pokusy do 10 min bez postupu se nepočítají). Na instanci, která tiskárnu právě
+  nesbírá, je `stav` vždy `neznamy` – na FTP nesahá a uloženou chybu by jinak hlásila i po restartu tiskárny.
+- **Krátký tisk bez hmotnosti se hlásí taky.** Tiché zůstávají jen pokusy do 10 min, které nic nevytiskly
+  (postup 0 %). Krátký tisk s postupem je v seznamu `bez_hmotnosti`, počítá se do řady a bere ho
+  i `resolve_missing` (dřív by při zaseknutém FTP propadl beze stopy).
+- **Tisk bez hmotnosti je viditelný problém.** Vlastní dokončený tisk se zdrojem `none` zapíše WARNING
+  „skončil bez známé hmotnosti – ze Spoolmanu se nic neodečetlo“. Dokud `bez_hmotnosti_po_sobe` ≥ 1, je
+  `collector_status` ve stavu `degraded` a nový atribut `duvod` říká proč (text i pro ostatní důvody:
+  plánovač, tiskárna bez zprávy, sync). `/health` se nemění – watchdog kvůli tomu add-on nerestartuje.
+  V HA visí jedna trvalá notifikace (`persistent_notification`, ID `bambu_p2s_zdroj_hmotnosti`): přepíše se
+  jen při změně (další tisk, jiná chyba) a zmizí, jakmile další tisk hmotnost má nebo se tisky opraví.
+  Když HA službu odmítne nebo neodpovídá, je to v logu jako WARNING (poprvé a pak nejvýš jednou za hodinu,
+  s HTTP kódem) a další pokus je až za 5 min, ne v každém kole plánovače.
+- **Porucha sběru zvlášť: atribut `porucha_sberu`.** `degraded` kvůli tiskům bez hmotnosti může trvat dny
+  a stavový spouštěč dohledu („do `degraded` na 15 min“) by po tu dobu další poruchu neohlásil. Atribut
+  `porucha_sberu` nese jen důvody sběru (plánovač stojí, tiskárna déle než 5 min bez zprávy, sync déle než
+  60 min bez úspěchu; jinak null), `duvod` nese všechno. Automatizace „collector tiskárny neběží“ má navíc
+  šablonový spouštěč na `porucha_sberu` a samotné tisky bez hmotnosti už jako „collector neběží“ nehlásí –
+  ty mají vlastní push „Odečty filamentu stojí“ (`tiskarna_odecty_stoji`, tag `tiskarna-odecty`, nejvýš
+  1× za 12 h). Proti add-onu < 0.19.3 se automatizace chovají jako dřív.
+- **Šetrnost k FTP tiskárny.** Po 2 selháních spojení (421, `WRONG_VERSION_NUMBER`, timeout, přihlášení)
+  u jednoho tisku se už nezkouší, jen jednou na konci tisku – dřív 6 pokusů za tisk. Hledání
+  i stažení 3MF jde jedním spojením (slice_info pro cache se bere z téhož stažení) a spojení se zavírá vždy:
+  po výjimce při přihlášení, při selhání TLS handshaku (dřív zůstal viset surový socket do úklidu paměti)
+  i po chybě uprostřed stahování. Spadlé spojení při výpisu adresáře už není „soubor nenalezen“: když výpis
+  spadne až po nalezení souboru, stahuje se novým spojením (na starém může čekat opožděná odpověď), když
+  před ním, je to chyba spojení. Odpověď 4xx na výpis jednoho adresáře spojení neukončí. Jako „zaseknutý,
+  pomůže restart tiskárny“ se hlásí jen 421 „too many connections“ a `WRONG_VERSION_NUMBER`; jiné 421
+  (ukončení nečinného spojení) je obecná chyba spojení.
+- **`ams_remain` jen u cívek s RFID** (nenulové `tag_uid` nebo `tray_uuid` na začátku i na konci tisku).
+  U cívky bez RFID může `remain` do tiskárny zapisovat Špulkař (`set_filament_weight`) – změna během tisku
+  pak není spotřeba tisku. Session uložené starším kódem mají v `trays` jen `tray_uuid`; ten Bambu cívky
+  mají nenulový, takže se pro ně nic nemění.
+- **Nový příkaz `resolve_missing[:<dní>][:nanecisto]`** (výchozí 30, nejvýš 120): pro vlastní tisky bez
+  hmotnosti zkusí 3MF znovu z tiskárny a doúčtuje je jako `resolve:<konec_id>`. Jen na instanci, která
+  tiskárnu sbírá, a mimo tisk. **Nejdřív `:nanecisto`**: 3MF se stáhnou a spočítá se, co by se odečetlo
+  z které cívky, ale nezapíše se nic (DB, cache ani Spoolman). Souhrn je po cívkách („cívka #21 60.0 g
+  (2×)“), tisk po tisku je v logu. Pojistky ostrého i zkušebního běhu:
+  - tisk, jehož cívka má ve Spoolmanu po konci tisku zápis, který add-on neudělal (vážení, ruční odečet
+    během výpadku), se přeskočí – odečet by mohl být podruhé; rozhodne obsluha (`settled`, nebo po kontrole
+    `resolve:<konec_id>`). Vlastní zápisy add-on pozná podle deníku odečtů a podle času svého posledního
+    zápisu (soubor `3mf_cache/spoolman_zapisy.json`),
+  - 3MF, jehož predikce nesedí na dobu tisku hlášenou tiskárnou, se nepoužije; stejně tak 3MF, který není
+    s čím porovnat (session nemá dobu tisku z tiskárny, nebo soubor nemá predikci) – vlastní skupina souhrnu,
+  - souhrn vyjmenuje tisky, u kterých se cívka vzala z dnešního přiřazení slotu (deník slotů pro dobu tisku
+    nic nemá),
+  - tisky téhož souboru sdílejí jedno stažení; tisk bez 3MF na tiskárně zůstane beze změny; první chyba
+    spojení běh ukončí.
+- **`resolve:<konec_id>` u tisku bez zdroje** už nevrací „přepočteno: None g (none)“, ale důvod: 3MF se
+  zkoušel a jak to dopadlo, nebo se nezkoušel (vyčerpané pokusy → `resolve_missing` / `refetch_3mf`,
+  instance tiskárnu nesbírá).
+- **`tools/check.py`** má tři nové řádky – „Zdroj hmotnosti (3MF)“, „Tisky bez hmotnosti“ a „Odečty do
+  Spoolmanu“ – a „Vše v pořádku“ píše jen bez FAIL i WARN. „Odečty do Spoolmanu“ stojí na tom, co ví add-on
+  (řada tisků bez hmotnosti, fronta doúčtování starší než 15 min); `last_used` ze Spoolmanu (jen GET) je
+  doplněk – cizí zápis výpadek nezakryje a tisk uzavřený ručně (`settled`, `:bez_spoolmanu`) není FAIL.
+  Řádek „Collector“ není FAIL jen kvůli tiskům bez hmotnosti (hlásí je řádky o odečtech). Funguje i proti
+  add-onu bez atributu `zdroj_hmotnosti` (řadu spočítá z historie).
+- Postup při výpadku a přesné chování `resolve:<konec_id>` a `set_plan` je v
+  `docs/troubleshooting.md` (kapitola „Odečty stojí – zdroj hmotnosti“).
+
+## 0.19.2 - 2026-10-16
+
+Párování filamentů 3MF na sloty AMS, když barvy projektu nesedí na barvy v AMS. Bez změny schématu DB
+(nová hodnota `mapping_source` je jen text). Číslo 0.19.1 drží nouzový rollback na kód 0.18.2
+(větev `rollback-0.19.1`) – kdyby byl po 0.19.2 potřeba, musí dostat vyšší číslo (0.19.3 je od 9. 12. obsazené,
+tedy 0.19.4 a výš).
+Nástěnku (homeassistant/dashboards/bambu_stats.py) nasadit znovu po aktualizaci add-onu.
+
+- **Párování podle pořadí úseků.** Projekty z MakerWorldu nesou autorovy barvy (`#FFFF00`, `#0EC5FA`,
+  `#FF0000`, `#FF8000`), AMS má Generic PLA s vlastními (`#FFF144`, `#46A8F9`, `#F72323`, `#F98C36`). Žádný
+  filament se nespároval podle barvy, řádky zůstaly `unmapped` a ze Spoolmanu se neodečetlo nic (12. 10.
+  M4RSF17W, 16. 10. M522SQ63 a M52HX4MS – vše dohledáno ručně). Teď se pořadí slotů z `tray_spans` (první
+  výskyt slotu s úsekem ≥ 2 %) spáruje s pořadím filamentů podle první vrstvy v `layer_filament_lists`
+  z `slice_info.config` (`mapping_source = poradi_useku`). Jen jednoznačný případ: stejný počet filamentů
+  s nenulovou spotřebou a slotů, žádné dva filamenty se stejnou první vrstvou, stejná skupina materiálu
+  a filamenty spárované podle barvy musí na svém místě sedět. Jinak (auto-refill, výměna cívky za tisku,
+  3MF bez `layer_filament_lists`) řádky zůstanou `unmapped`. T-příkazy z G-code se nečtou – v cache je
+  jen `slice_info.config`.
+- **Nespárovaný filament je vidět.** `spoolman_pending` má nové atributy `nesparovane` (tisk, konec ID,
+  gramy, počet filamentů, důvod), `nesparovane_pocet` a `nesparovane_g`: vlastní dokončené tisky
+  posledních 120 dní s řádkem bez slotu nad 0,5 g, mimo settled a systémové úlohy. Fronta doúčtování je
+  nezpracovává (není z čeho odečíst), stav senzoru se nemění. Na nástěnce se ukážou v kartě fronty
+  doúčtování („Filament bez slotu AMS“), karta se zobrazí i jen kvůli nim. Zmizí po `settled` nebo po
+  přepočtu, který řádky přiřadí.
+- Ručně doúčtované session (`settled`, např. M4RSF17W, M522SQ63, M52HX4MS) se dál nepřepočítávají –
+  oprava se na ně zpětně neuplatní. Starší nespárované session bez `settled` se samy nepřepočítají
+  (fronta je nezná), jen se objeví v `nesparovane`.
+
 ## 0.19.0 - 2026-09-30
 
 Opravy podle auditu integrace z 30. 9. 2026. Schéma DB 8 (aditivně `sessions.manual_plan_g/_m`, v logu

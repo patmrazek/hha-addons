@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import logging
 import math
@@ -11,7 +12,7 @@ import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import aggregates, hms as hmsmod, locator
+from . import aggregates, hms as hmsmod, locator, threemf
 from .config import PrinterConfig, Settings
 from .db import Database
 from .filament import FilamentResolver
@@ -20,7 +21,7 @@ from .ha_mqtt import HAPublisher
 from .printer_mqtt import PrinterMQTT
 from .sampler import Sampler
 from .spoolman import Spoolman
-from .util import VOID_SQL, je_vlastni, material_group
+from .util import VOID_SQL, je_vlastni, je_void, material_group
 from .sync import GitSync
 from .state_machine import Event, Snapshot, StateMachine
 
@@ -43,6 +44,22 @@ SNIMEK_SLOTU_S = 600        # publish_slots bere údaje tiskárny jen ze snímku
 JINDE_DUVOD = "tiskárnu teď sleduje jiná lokalita nebo není v dosahu"
 ZIVA_ZPRAVA_S = 300         # živou cloud entitu u otevřené session číst jen se zprávou z tiskárny mladší než tohle
 ZIVY_KONEC_S = 900          # …a v _finalize jen do 15 min po konci tisku (pak už entita patří dalšímu)
+# Tisk bez hmotnosti se nehlásí jen tehdy, když je kratší než tohle A ZÁROVEŇ nemá žádný postup (zrušený
+# pokus, který nic nevytiskl). Do 0.19.2 platilo „do 10 min nikdy“ – série krátkých tisků při výpadku zdroje
+# hmotnosti pak zůstala tichá a mimo doúčtování. Stejné pravidlo má seznam bez_hmotnosti (BEZ_HMOTNOSTI_SQL).
+BEZ_HMOTNOSTI_MIN_S = 600
+BEZ_HMOTNOSTI_SQL = f"(COALESCE(duration_s, 0) > {BEZ_HMOTNOSTI_MIN_S} OR COALESCE(last_percent, 0) > 0)"
+ZDROJ_KONTROLA_S = 300      # plánovač přepočítává řadu tisků bez hmotnosti z DB po této době (jinak po události)
+DOUCTOVANI_DNI = 30         # resolve_missing bez parametru: tisky za posledních tolik dní (nejvýš 120)
+DOUCTOVANI_PAUZA_S = 2      # resolve_missing: pauza mezi staženími, ať FTP tiskárny nedostane spojení v řadě
+NANECISTO = ("nanecisto", "nanečisto")   # resolve_missing …:nanecisto – jen náhled, nic se nezapíše
+NOTIFIKACE_ZNOVU_S = 300    # notifikace v HA se nepovedla → další pokus nejdřív za tolik (ne každých 30 s)
+NOTIFIKACE_VAROVAT_S = 3600  # …a WARNING o tom do logu poprvé a pak nejvýš jednou za hodinu
+
+
+def _trva(row: dict) -> bool:
+    """Pravidlo BEZ_HMOTNOSTI_SQL nad řádkem session: delší než 10 min, nebo s nenulovým postupem."""
+    return (row.get("duration_s") or 0) > BEZ_HMOTNOSTI_MIN_S or (row.get("last_percent") or 0) > 0
 # stav tisku z cloudu (ha-bambulab), při kterém smí instance bez tiskárny uvolnit cívku ze slotu (M9b)
 TISK_NEBEZI = ("idle", "finish", "failed", "offline")
 # hash commitu, ze kterého je add-on sestavený – zapisuje ho tools/publish_addon.sh a deploy_addon.sh
@@ -132,6 +149,17 @@ class Collector:
         # výsledek posledního příkazu z HA (atribut last_command v collector_status) – bez něj by
         # odmítnutý příkaz na nástěnce vypadal, jako že prošel
         self.last_command: dict | None = None
+        # Zdroj hmotnosti (0.19.3): poslední vlastní tisky po sobě bez hmotnosti. Drží se v paměti (health()
+        # nesmí do DB při každém dotazu) a přepočítává z DB po startu, po konci tisku, po příkazu a po 5 min.
+        self.prefix = prefix
+        self._bez_po_sobe: list[dict] = []
+        self._last_zdroj = 0.0
+        self._doucovani = threading.Lock()      # resolve_missing běží ve vlastním vlákně, jen jedno naráz
+        # otisk textu notifikace, která v HA právě visí (prázdný = žádná); v meta DB, ať ji restart nezaloží znovu
+        self._notifikace = str(self.db.get_meta(f"zdroj_hmotnosti_notifikace_{self.serial}") or "")
+        self._notifikace_dalsi = 0.0            # dřív se notifikace po neúspěchu znovu nezkouší (NOTIFIKACE_ZNOVU_S)
+        self._notifikace_varovano = 0.0         # kdy šlo do logu poslední WARNING o neúspěchu (0 = zatím žádné)
+        self._prepocitej_bez_hmotnosti()
 
     def _kde_je_tiskarna(self) -> tuple[str | None, bool | None]:
         """Sonda umístění tiskárny (locator.kde_je_tiskarna, v testech podstrčená): jeden pokus na adresu,
@@ -435,6 +463,11 @@ class Collector:
             except Exception:
                 LOG.exception("resolve selhal")
                 self._vysledek(cmd, False, "chyba – viz log add-onu")
+        elif cmd == "resolve_missing" or cmd.startswith("resolve_missing:"):
+            # resolve_missing[:<dní>] – hromadně doúčtovat vlastní tisky bez hmotnosti (3MF znovu z tiskárny).
+            # Ve vlastním vlákně: stahuje se soubor za souborem a callback MQTT nesmí stát minuty.
+            threading.Thread(target=self._resolve_missing_ve_vlakne, args=(cmd,),
+                             name=f"doucovani-{self.serial[-4:]}", daemon=True).start()
         elif cmd.startswith("set_plan:"):
             # set_plan:<konec_id>:<gramy>[:<metry>][:bez_spoolmanu] – ruční plán tisku (set_plan:<konec_id>:- ho zruší)
             try:
@@ -468,6 +501,7 @@ class Collector:
         sid = session.get("id") if isinstance(session, dict) else session
         self.last_command = {"cmd": cmd[:120], "result": "provedeno" if provedeno else "odmítnuto", "reason": duvod,
                              "session": sid, "ts": dt.datetime.fromtimestamp(time.time(), self.tz).strftime("%Y-%m-%dT%H:%M:%S")}
+        self._prepocitej_bez_hmotnosti()        # set_plan, settled i resolve mění, které tisky jsou bez hmotnosti
         self._publish_status()
 
     def _odmitni(self, cmd: str, duvod: str, session: dict | str | None = None):
@@ -517,16 +551,352 @@ class Collector:
             return
         with self._resolve_lock:
             row = self.db.get_session(row["id"]) or row
+            pokusu = self.filament.pokusu_3mf(row["id"])
             out = self.filament.resolve(row, final=True, allow_live=False)
+            stahovalo_se = self.filament.pokusu_3mf(row["id"]) > pokusu
         self._stats_dirty = True
         self.publish_stats(force=True)
         LOG.info("session %s přepočtena: %s", row["id"][-8:], out)
-        if out is not None:
+        if out is not None and (out.get("source") or "none") == "none":
+            # Dřív „přepočteno: None g (none)“ – z toho nešlo poznat, že se 3MF vůbec nezkoušel (tisk z výpadku
+            # FTP má pokusy vyčerpané a paměť je drží do restartu add-onu).
+            if stahovalo_se:
+                duvod = self.filament.vysledek_3mf.get(row["id"], ("", ""))[1] or "3MF se nepoužil"
+            elif self.filament.pokusy_vycerpany(row["id"]):
+                duvod = ("3MF se nezkoušel – pokusy o stažení u tohoto tisku jsou vyčerpané (použij resolve_missing, "
+                         "nebo refetch_3mf u posledního tisku)")
+            elif not self.live:
+                duvod = "3MF se nezkoušel – tiskárna tu není (instance jen synchronizuje)"
+            else:
+                duvod = f"3MF se nezkoušel (stav 3MF: {row.get('threemf_status') or 'nenačten'})"
+            LOG.warning("resolve: session %s zůstává bez hmotnosti – %s", row["id"][-8:], duvod)
+            self._vysledek(cmd, True, f"beze změny – tisk zůstává bez hmotnosti: {duvod}; jinak set_plan", row)
+        elif out is not None:
             self._vysledek(cmd, True, f"přepočteno: {out['g']} g ({out['source']})", row)
         elif row.get("manual_override"):
             self._vysledek(cmd, True, "spotřeba je uzavřená ručně (settled) – nepřepočítává se", row)
         else:
             self._vysledek(cmd, True, "beze změny – zdroj spotřeby teď není k dispozici", row)
+
+    def _resolve_missing_ve_vlakne(self, cmd: str):
+        if not self._doucovani.acquire(blocking=False):
+            self._odmitni(cmd, "hromadné doúčtování už běží")
+            return
+        try:
+            self._resolve_missing(cmd)
+        except Exception:
+            LOG.exception("resolve_missing selhal")
+            self._vysledek(cmd, False, "chyba – viz log add-onu")
+        finally:
+            self._doucovani.release()
+
+    def _resolve_missing(self, cmd: str):
+        """resolve_missing[:<dní>][:nanecisto] – doúčtuje vlastní dokončené tisky bez hmotnosti (seznam
+        bez_hmotnosti) z posledních N dní (výchozí 30, nejvýš 120): pro každý zkusí 3MF znovu z tiskárny
+        a přepočítá ho jako resolve:<id> – spotřeba z 3MF (u nedokončeného tisku × postup), cívka podle
+        deníku slotů v době tisku, odečet do Spoolmanu. Určeno pro chvíli, kdy FTP tiskárny po výpadku
+        zase funguje.
+
+        S :nanecisto se 3MF stáhnou a spočítá se, co by se odečetlo z které cívky, ale nic se nezapíše
+        (ani DB, ani cache, ani Spoolman) – hromadný zápis do Spoolmanu nemá jít naslepo. Spoolman nevede
+        historii a add-on neví, jestli někdo cívku během výpadku nepřevážil nebo neodečetl ručně.
+
+        Pojistky navíc proti resolve:<id>:
+        - jen instance, která tiskárnu sbírá, a jen když neběží tisk (stahují se celé 3MF, jeden po druhém;
+          tisky téhož souboru sdílejí jedno stažení);
+        - 3MF, jehož predikce nesedí na dobu tisku hlášenou tiskárnou, nebo ji není s čím porovnat, se
+          nepoužije (pod stejným jménem bývá novější slicing) – session se nezmění, rozhodne obsluha
+          (resolve:<id> nebo set_plan);
+        - tisk, jehož cívka má ve Spoolmanu po konci tisku zápis, který add-on neudělal (vážení, ruční
+          odečet), se přeskočí – odečet by mohl být podruhé; rozhodne obsluha (settled, nebo resolve:<id>);
+        - tisk, jehož 3MF na tiskárně není, se přeskočí beze změny (zůstává na set_plan);
+        - první chyba spojení s FTP běh ukončí – do zaseknutého serveru se další spojení neposílají;
+        - settled, ruční plán a 3MF ve stavu mismatch se nechávají být.
+        Souhrn (odečet po cívkách) jde do last_command a do logu, tisk po tisku do logu."""
+        casti_cmd = [c.strip() for c in cmd.split(":")[1:]]
+        nanecisto = bool(casti_cmd) and casti_cmd[-1].lower() in NANECISTO
+        if nanecisto:
+            casti_cmd.pop()
+        try:
+            dni = int(casti_cmd[0]) if casti_cmd else DOUCTOVANI_DNI
+        except ValueError:
+            dni = 0
+        if len(casti_cmd) > 1 or not 1 <= dni <= 120:
+            self._odmitni(cmd, "nečitelný příkaz – formát resolve_missing[:<dní 1–120>][:nanecisto]")
+            return
+        if not self.live:
+            self._odmitni(cmd, "tiskárna tu není (instance jen synchronizuje) – 3MF stáhnout nejde")
+            return
+        with self._lock:
+            sess = self.sm.session
+        if sess is not None:
+            self._odmitni(cmd, f"běží tisk {sess.subtask_name or sess.id[-8:]} – hromadné doúčtování spusť až po něm")
+            return
+        tisky = self.bez_hmotnosti(dni)
+        if not tisky:
+            self._vysledek(cmd, True, f"žádný vlastní tisk bez hmotnosti za posledních {dni} dní")
+            return
+        rezim = "resolve_missing nanečisto" if nanecisto else "resolve_missing"
+        LOG.info("%s: %d tisků bez hmotnosti za posledních %d dní – zkouším 3MF z tiskárny", rezim, len(tisky), dni)
+        self._vysledek(cmd, True, f"probíhá – {len(tisky)} tisků bez hmotnosti")
+        zapisy = self._posledni_zapisy_spoolmanu()      # last_used cívek PŘED během (pak už je mění on sám)
+        hotovo, neni, nesedi, neoverene, cizi, preskoceno, podle_dneska = [], [], [], [], [], [], []
+        civky: dict[int, dict] = {}                     # cívka → {"g": odečet, "n": tisků}
+        gramy = neodecteno = 0.0
+        preruseno, spojeni = None, False
+        with self.filament.spolecne_stazeni():
+            for t in tisky:
+                with self._lock:
+                    zabrano = self.sm.session is not None or not self.live
+                if zabrano:
+                    preruseno = "mezitím začal tisk nebo tiskárna odjela"
+                    break
+                if spojeni:
+                    time.sleep(DOUCTOVANI_PAUZA_S)      # jen po skutečném spojení na FTP (sdílené stažení nečeká)
+                kratke = t["id"][-8:]
+                with self._resolve_lock:
+                    row = self.db.get_session(t["id"])
+                    if (not row or row.get("manual_override") or row.get("manual_plan_g") is not None
+                            or (row.get("filament_source") or "none") != "none"):
+                        continue                    # mezitím opraveno ručně (set_plan, settled) nebo frontou
+                    self.filament.zapomen_3mf(row["id"])
+                    radky = self.filament.nahled(row)
+                    spojeni = self.filament.pokusu_3mf(row["id"]) > 0
+                    kod, popis = self.filament.vysledek_3mf.get(row["id"], ("", ""))
+                    cizi_zapis = self._cizi_zapis(row, radky or [], zapisy)
+                    if radky is not None and not cizi_zapis and not nanecisto:
+                        # refetch=True: stažení, které nevrátí 'ok', se do DB nezapíše. 3MF už je z náhledu
+                        # ve sdíleném stažení, další spojení na FTP nevznikne.
+                        out = self.filament.resolve(dict(row), final=True, allow_live=False, refetch=True,
+                                                    overit_predikci=True)
+                        radky = self.db.filaments(row["id"]) if out and (out.get("source") or "none") != "none" else None
+                        if radky is None:
+                            kod = ""
+                nazev = f"{row.get('subtask_name') or '?'} ({kratke}, konec {self._den_cas(row['ended_ts'])})"
+                if radky is not None and cizi_zapis:
+                    cizi.append(kratke)
+                    LOG.warning("%s: %s se %s – %s", rezim, nazev, "přeskočí" if nanecisto else "přeskakuje", cizi_zapis)
+                elif radky is not None:
+                    hotovo.append(kratke)
+                    po_civkach: dict[int, float] = {}
+                    for r in radky:
+                        g = r.get("used_g") or 0
+                        odecet = g if nanecisto else (r.get("spool_deducted_g") or 0)
+                        gramy += g
+                        if not r.get("spool_id"):
+                            neodecteno += g
+                            continue
+                        neodecteno += max(0.0, g - odecet)
+                        po_civkach[r["spool_id"]] = po_civkach.get(r["spool_id"], 0.0) + odecet
+                        if (r.get("tray_global") is not None and kratke not in podle_dneska
+                                and not self.db.slot_spool_at(self.serial, r["tray_global"], row.get("started_ts") or 0)):
+                            podle_dneska.append(kratke)     # deník pro dobu tisku nic nemá → cívka, která je ve slotu dnes
+                    for sid, g in po_civkach.items():
+                        c = civky.setdefault(sid, {"g": 0.0, "n": 0})
+                        c["g"], c["n"] = c["g"] + g, c["n"] + 1
+                    LOG.info("%s: %s: %.1f g → %s%s", rezim, nazev, sum(r.get("used_g") or 0 for r in radky),
+                             ", ".join(f"cívka #{sid} {g:.1f} g" for sid, g in sorted(po_civkach.items())) or "žádná cívka",
+                             " (cívka podle dnešního přiřazení slotu)" if kratke in podle_dneska else "")
+                elif kod in threemf.CHYBY_SPOJENI:
+                    preruseno = popis
+                    break
+                elif kod == "predikce":
+                    nesedi.append(kratke)
+                elif kod == "neoverene":
+                    neoverene.append(kratke)
+                elif kod in ("nenalezen", "not_found"):
+                    neni.append(kratke)
+                else:
+                    preskoceno.append(kratke)       # 3MF ve stavu mismatch, nečitelný soubor, tiskárna bez adresy
+        if not nanecisto:
+            self._stats_dirty = True
+            self.publish_stats(force=True)
+        seznam = lambda ids: ", ".join(ids[:10]) + (" …" if len(ids) > 10 else "")   # noqa: E731
+        po_civkach_txt = ", ".join(f"cívka #{sid} {c['g']:.1f} g ({c['n']}×)" for sid, c in sorted(civky.items()))
+        casti = [("NANEČISTO, nic se nezapsalo – doúčtovalo by se " if nanecisto else "doúčtováno ")
+                 + f"{len(hotovo)} z {len(tisky)} tisků ({gramy:.1f} g)" + (f": {po_civkach_txt}" if po_civkach_txt else "")]
+        if neodecteno > 0.05:
+            casti.append(f"bez odečtu {neodecteno:.1f} g (filament bez cívky nebo čeká ve frontě)")
+        if podle_dneska:
+            casti.append(f"cívka podle dnešního přiřazení slotu (deník pro dobu tisku nic nemá): {seznam(podle_dneska)}")
+        if cizi:
+            casti.append(f"přeskočeno – cívka má ve Spoolmanu po konci tisku cizí zápis (vážení, ruční odečet?): "
+                         f"{seznam(cizi)} → settled, nebo po kontrole resolve:<konec_id>")
+        if neni:
+            casti.append(f"3MF na tiskárně není: {seznam(neni)}")
+        if nesedi:
+            casti.append(f"3MF nesedí na tisk (predikce): {seznam(nesedi)}")
+        if neoverene:
+            casti.append(f"3MF nelze ověřit (predikci není s čím porovnat): {seznam(neoverene)} → po kontrole resolve:<konec_id>")
+        if preskoceno:
+            casti.append(f"přeskočeno: {seznam(preskoceno)}")
+        if preruseno:
+            casti.append(f"přerušeno – {preruseno}")
+        if neni or nesedi or preskoceno or preruseno:
+            casti.append("zbylé oprav přes set_plan:<konec_id>:<gramy>")
+        if nanecisto and hotovo:
+            casti.append(f"ostrý běh: resolve_missing:{dni}")
+        souhrn = "; ".join(casti)
+        (LOG.warning if preruseno else LOG.info)("%s: %s", rezim, souhrn)
+        self._vysledek(cmd, bool(hotovo) or not preruseno, souhrn)
+        self._obnov_notifikaci()
+
+    def _den_cas(self, ts) -> str:
+        t = dt.datetime.fromtimestamp(ts, self.tz)
+        return f"{t.day}. {t.month}. {t:%H:%M}"
+
+    def _posledni_zapisy_spoolmanu(self) -> dict[int, float]:
+        """Cívka → čas posledního zápisu spotřeby ve Spoolmanu (last_used, epocha; Spoolman ho vede v UTC)."""
+        out: dict[int, float] = {}
+        if not (self.spoolman and self.spoolman.enabled):
+            return out
+        for c in self.spoolman.spools(include_archived=True):
+            try:
+                t = dt.datetime.fromisoformat(str(c.get("last_used") or "").replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            out[c["id"]] = (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).timestamp()
+        return out
+
+    def _cizi_zapis(self, row: dict, radky: list[dict], zapisy: dict[int, float]) -> str | None:
+        """Má cívka, ze které by se tisk doúčtoval, ve Spoolmanu po konci tisku zápis, který add-on neudělal?
+
+        Spoolman nevede historii, jen last_used. Zápis po konci tisku je v pořádku, když je to poslední zápis
+        téhle instance (resolver si jeho čas pamatuje), nebo ho vysvětlí odečet pozdějšího tisku evidovaný
+        v deníku add-onu (kterékoli lokality; hodina rezervy na frontu doúčtování).
+        Jinak cívku někdo vážil nebo odečítal ručně a o tisku nejspíš věděl – doúčtování by bylo podruhé
+        (9. 12. 2026: last_used 19. 11. 13:12 proti poslednímu odečtu add-onu 17. 11. 21:54). Vrátí popis, nebo None."""
+        konec = row.get("ended_ts") or 0
+        for sid in sorted({r["spool_id"] for r in radky if r.get("spool_id") and (r.get("used_g") or 0) > 0}):
+            zapis = zapisy.get(sid)
+            if not zapis or zapis <= konec:
+                continue
+            # zápis z tohoto běhu add-onu zná resolver přesně (set_plan před chvílí); starší a zápisy druhé
+            # lokality jen podle deníku odečtů: poslední tisk s odečtem z téhle cívky
+            if zapis <= self.filament.posledni_zapis(sid) + 120:
+                continue
+            vlastni = self.db.query("""SELECT MAX(s.ended_ts) AS t FROM sessions s JOIN session_filaments f ON f.session_id = s.id
+                                       WHERE s.printer_serial = ? AND f.spool_id = ? AND COALESCE(f.spool_deducted_g, 0) > 0.05""",
+                                    (self.serial, sid))[0]["t"]
+            if vlastni and zapis <= vlastni + 3600:
+                continue
+            return (f"cívka #{sid} má ve Spoolmanu zápis z {self._den_cas(zapis)}, novější než konec tisku a žádný "
+                    f"odečet add-onu ho nevysvětluje (vážení nebo ruční odečet?)")
+        return None
+
+    # --- zdroj hmotnosti ------------------------------------------------------------------------
+    def _je_bez_hmotnosti(self, row: dict) -> bool:
+        """Vlastní dokončený tisk, který skončil bez známé hmotnosti (zdroj 'none') – stejná pravidla jako
+        seznam bez_hmotnosti: ne systémová úloha ani prázdná přípravná session, ne settled a ne pokus do
+        10 min bez postupu (krátký tisk, který něco vytiskl, se hlásí – viz BEZ_HMOTNOSTI_MIN_S)."""
+        return bool(row.get("ended_ts") and row.get("result") in ("success", "failed", "cancelled")
+                    and (row.get("filament_source") or "none") == "none" and not row.get("manual_override")
+                    and _trva(row) and not je_void(row)
+                    and je_vlastni(row, self.settings.sync_instance))
+
+    def bez_hmotnosti_po_sobe(self, days: int = 120) -> list[dict]:
+        """Poslední vlastní dokončené tisky po sobě bez hmotnosti, od nejnovějšího.
+
+        Řadu ukončí první tisk se známou hmotností nebo ručně uzavřený (settled) – a taky tisk druhé
+        lokality: tiskárna mezitím tiskla jinde a starší řada téhle instance už není aktuální (lokalita,
+        odkud tiskárna odjela, by jinak hlásila problém napořád). Pokus do 10 min bez postupu se
+        přeskočí (do řady se nepočítá a nekončí ji), void session se neberou vůbec."""
+        since = int(time.time()) - days * 86400
+        rows = self.db.query(f"""SELECT id, subtask_name, ended_ts, duration_s, result, origin, manual_override,
+                                        filament_source, print_type, gcode_file, end_source, last_percent
+                                 FROM sessions
+                                 WHERE printer_serial = ? AND ended_ts IS NOT NULL AND ended_ts >= ?
+                                   AND result IN ('success', 'failed', 'cancelled') AND NOT {VOID_SQL}
+                                 ORDER BY ended_ts DESC LIMIT 200""", (self.serial, since))
+        rada = []
+        for r in rows:
+            if not je_vlastni(r, self.settings.sync_instance) or r.get("manual_override") \
+                    or (r.get("filament_source") or "none") != "none":
+                break
+            if _trva(r):
+                rada.append(r)
+        return rada
+
+    def _prepocitej_bez_hmotnosti(self):
+        try:
+            self._bez_po_sobe = self.bez_hmotnosti_po_sobe()
+        except Exception:
+            LOG.exception("zjištění tisků bez hmotnosti selhalo")
+
+    def _iso(self, ts) -> str | None:
+        return dt.datetime.fromtimestamp(ts, self.tz).isoformat(timespec="seconds") if ts else None
+
+    def _zdroj_hmotnosti(self) -> dict:
+        """Atribut zdroj_hmotnosti u collector_status. Kontrakt čte i stolní dashboard – názvy neměnit:
+        stav ok | chyba | neznamy (zdroj 3MF), posledni_ok a posledni_chyba_cas ISO s časovou zónou nebo null."""
+        z = self.filament.zdravi
+        # Stav je výsledek posledního pokusu o 3MF. Instance, která tiskárnu nesbírá (tiskárna odjela nebo je
+        # vypnutá), na FTP nesahá a uložená 'chyba' by tu visela napořád – i po restartu tiskárny, který ji spraví.
+        return {"stav": z.stav if self.live else "neznamy", "posledni_ok": self._iso(z.posledni_ok),
+                "posledni_chyba": z.posledni_chyba,
+                "posledni_chyba_cas": self._iso(z.posledni_chyba_cas), "chyb_po_sobe": z.chyb_po_sobe,
+                "bez_hmotnosti_po_sobe": len(self._bez_po_sobe)}
+
+    def _text_notifikace(self, bez: list[dict]) -> str:
+        posledni = bez[0]
+        konec = dt.datetime.fromtimestamp(posledni["ended_ts"], self.tz)
+        z = self.filament.zdravi
+        radky = [f"Tisků po sobě bez známé hmotnosti: **{len(bez)}** – ze Spoolmanu se za ně nic neodečetlo. "
+                 f"Poslední: {posledni.get('subtask_name') or '?'} ({konec.day}. {konec.month}. {konec:%H:%M})."]
+        if z.stav == "chyba":
+            radky.append(f"Zdroj 3MF: {z.posledni_chyba}.")
+        elif z.stav == "ok":
+            radky.append("Zdroj 3MF (FTP tiskárny) teď funguje.")
+        radky.append("Co s tím: až FTP tiskárny funguje, pošli příkaz `resolve_missing:30:nanecisto` (náhled – co by se "
+                     "z které cívky odečetlo, nic nezapíše). Tisky, jejichž cívku jsi mezitím vážil nebo odečítal ručně, "
+                     "uzavři `settled:<konec_id>`, pak `resolve_missing:30`; zbylé oprav `set_plan:<konec_id>:<gramy>`. "
+                     f"Seznam je v atributu `bez_hmotnosti` u `sensor.{self.prefix}_spoolman_pending`.")
+        return "\n\n".join(radky)
+
+    def _obnov_notifikaci(self):
+        """Trvalá notifikace v HA (persistent_notification s pevným ID), dokud poslední vlastní tisky nemají
+        hmotnost. Jedna: se stejným ID ji HA přepíše, a volá se jen při změně textu (další tisk bez hmotnosti,
+        jiná chyba zdroje). Zmizí, jakmile řada skončí – další tisk hmotnost má, nebo se tisky opravily
+        (resolve_missing, set_plan, settled). Když HA volání odmítne nebo neodpoví, další pokus je nejdřív
+        za NOTIFIKACE_ZNOVU_S a do logu jde WARNING (poprvé a pak nejvýš jednou za hodinu) – jinak by add-on
+        posílal POST každých 30 s a nikde nebylo vidět, že notifikace nevznikla. Volat mimo zámky (HTTP)."""
+        try:
+            if not self.ha.available:
+                return
+            nid = f"{self.prefix}_zdroj_hmotnosti"
+            bez = self._bez_po_sobe
+            if not bez:
+                if not self._notifikace:
+                    return
+                text, otisk = "", ""
+                sluzba, data = "dismiss", {"notification_id": nid}
+            else:
+                text = self._text_notifikace(bez)
+                otisk = hashlib.md5(text.encode()).hexdigest()
+                if otisk == self._notifikace:
+                    return
+                sluzba, data = "create", {"notification_id": nid, "message": text,
+                                          "title": f"{self.printer.name}: odečty filamentu stojí"}
+            ted = time.time()
+            if ted < self._notifikace_dalsi:
+                return
+            if self.ha.call_service("persistent_notification", sluzba, data):
+                if self._notifikace_varovano:
+                    LOG.info("notifikace o zdroji hmotnosti v HA už prošla (persistent_notification.%s)", sluzba)
+                self._notifikace, self._notifikace_dalsi, self._notifikace_varovano = otisk, 0.0, 0.0
+                self.db.set_meta(f"zdroj_hmotnosti_notifikace_{self.serial}", otisk)
+                if not bez:
+                    LOG.info("tisky po sobě bez hmotnosti už nejsou – notifikace v HA zrušena")
+                return
+            self._notifikace_dalsi = ted + NOTIFIKACE_ZNOVU_S
+            if not self._notifikace_varovano or ted - self._notifikace_varovano >= NOTIFIKACE_VAROVAT_S:
+                self._notifikace_varovano = ted
+                LOG.warning("notifikaci o zdroji hmotnosti se v HA nepovedlo %s (persistent_notification.%s: %s) – "
+                            "další pokus za %d min; stav je i tak v atributu zdroj_hmotnosti u collector_status",
+                            "zrušit" if not bez else "založit", sluzba, getattr(self.ha, "last_error", None) or "bez odpovědi",
+                            NOTIFIKACE_ZNOVU_S // 60)
+        except Exception:
+            LOG.exception("notifikace o zdroji hmotnosti selhala")
 
     def _assign_slot(self, cmd: str):
         """assign_slot:<konec_id>:<tray_global> – slot, ze kterého tisk šel (když ho tiskárna neposlala).
@@ -851,8 +1221,19 @@ class Collector:
                     self.filament.resolve(self.db.get_session(sid), final=True, allow_live=zive)
                 except Exception:
                     LOG.exception("resolver filamentu selhal")
+            row = self.db.get_session(sid) or row
+            if self._je_bez_hmotnosti(row):
+                # Do 0.19.2 tichý stav: 21 tisků od 17. 11. 2026 skončilo bez hmotnosti a nic to nehlásilo.
+                z = self.filament.zdravi
+                LOG.warning("tisk %s (%s) skončil bez známé hmotnosti – ze Spoolmanu se nic neodečetlo (3MF: %s; "
+                            "cloud hmotnost není). Oprava: set_plan:%s:<gramy>, nebo resolve_missing, až FTP tiskárny funguje",
+                            row.get("subtask_name") or "?", sid[-8:],
+                            z.posledni_chyba if z.stav == "chyba" else (row.get("threemf_status") or "nenačten"), sid[-8:])
+        self._prepocitej_bez_hmotnosti()
         self._stats_dirty = True
         self.publish_stats(force=True)
+        self._publish_status()
+        self._obnov_notifikaci()
         self.export_csv()
         self._run_sync(cekat=True)
 
@@ -1162,14 +1543,32 @@ class Collector:
 
         Fronta doúčtování je nezná – není co doúčtovat. Vznikají, když 3MF nesedí nebo chybí a cloud hodnota
         se odmítne jako zastaralá (M2c, M3b), nebo u LAN tisku bez 3MF. Bez tohohle seznamu by to byl tichý
-        pododečet. Tisky do 10 min, void a nevlastní se neukazují; zmizí po set_plan nebo settled."""
+        pododečet. Pokusy do 10 min bez postupu, void a nevlastní se neukazují (od 0.19.3 se krátký tisk
+        s postupem ukazuje – dřív „do 10 min nikdy“); zmizí po set_plan nebo settled."""
         since = int(time.time()) - days * 86400
         return self.db.query(f"""SELECT id, subtask_name, ended_ts, duration_s FROM sessions
                                  WHERE printer_serial = ? AND ended_ts IS NOT NULL AND ended_ts >= ?
                                    AND COALESCE(filament_source, 'none') = 'none'
-                                   AND result IN ('success', 'failed', 'cancelled') AND COALESCE(duration_s, 0) > 600
+                                   AND result IN ('success', 'failed', 'cancelled') AND {BEZ_HMOTNOSTI_SQL}
                                    AND manual_override IS NOT 1 AND (origin IS NULL OR origin = ?) AND NOT {VOID_SQL}
                                  ORDER BY ended_ts""", (self.serial, since, self.settings.sync_instance or ""))
+
+    def nesparovane(self, days: int = 120) -> list[dict]:
+        """Vlastní dokončené tisky se spotřebou filamentu, který se nespároval s žádným slotem AMS.
+
+        Řádek bez slotu se do Spoolmanu neodečte nikdy a fronta doúčtování ho nezná (nemá z čeho
+        odečítat). Vzniká, když barvy projektu nesedí na barvy v AMS a pořadí úseků nerozhodlo
+        (12. 10. 2026 M4RSF17W, 16. 10. M522SQ63 a M52HX4MS – tehdy bez upozornění). Zmizí po settled
+        (ruční odečet) nebo set_plan / resolve, které řádky přiřadí."""
+        since = int(time.time()) - days * 86400
+        return self.db.query(f"""SELECT s.id, s.subtask_name, s.ended_ts, SUM(f.used_g) AS g, COUNT(*) AS n
+                                 FROM sessions s JOIN session_filaments f ON f.session_id = s.id
+                                 WHERE s.printer_serial = ? AND s.ended_ts IS NOT NULL AND s.ended_ts >= ?
+                                   AND f.tray_global IS NULL AND COALESCE(f.used_g, 0) > 0.5
+                                   AND s.manual_override IS NOT 1 AND (s.origin IS NULL OR s.origin = ?)
+                                   AND NOT {VOID_SQL}
+                                 GROUP BY s.id ORDER BY s.ended_ts""",
+                             (self.serial, since, self.settings.sync_instance or ""))
 
     def _duvod_fronty(self, r: dict) -> str:
         """Proč tisk čeká ve frontě doúčtování – atribut reason u položky spoolman_pending (M10d).
@@ -1204,6 +1603,7 @@ class Collector:
             return
         rows = self.pending_spool_sessions()
         bez = self.bez_hmotnosti()
+        nesp = self.nesparovane()
         cas = lambda ts: dt.datetime.fromtimestamp(ts, self.tz).strftime("%Y-%m-%dT%H:%M")   # noqa: E731
         self.pub.publish_value("spoolman_pending", len(rows),
                                {"grams": round(sum(r["pending_g"] or 0 for r in rows), 1),
@@ -1218,7 +1618,14 @@ class Collector:
                                 "bez_hmotnosti": [{"id": b["id"][-8:], "name": (b["subtask_name"] or "?")[:40],
                                                    "ended": cas(b["ended_ts"]), "min": round((b["duration_s"] or 0) / 60),
                                                    "reason": "bez hmotnosti – set_plan"} for b in bez[-15:]],
-                                "bez_hmotnosti_pocet": len(bez)})
+                                "bez_hmotnosti_pocet": len(bez),
+                                # filament bez slotu (barvy projektu nesedí na AMS) – neodečte se nikdy, fronta ho nezná
+                                "nesparovane": [{"id": x["id"][-8:], "name": (x["subtask_name"] or "?")[:40],
+                                                 "ended": cas(x["ended_ts"]), "g": round(x["g"] or 0, 1),
+                                                 "filamentu": x["n"], "reason": "filament bez slotu AMS – ruční odečet a settled"}
+                                                for x in nesp[-15:]],
+                                "nesparovane_pocet": len(nesp),
+                                "nesparovane_g": round(sum(x["g"] or 0 for x in nesp), 1)})
         self.push_slot_journal()
         if not rows or self.spoolman.reachable is False:
             return
@@ -1531,28 +1938,46 @@ class Collector:
                     "sync": ({"instance": sync.instance, "last_ok": int(sync.last_ok) if sync.last_ok else None,
                               "error": sync.last_error, "imported_total": sync.imported_total,
                               "import_errors": getattr(sync, "import_errors", 0)} if sync else None),
-                    "last_command": self.last_command}
+                    "last_command": self.last_command,
+                    "zdroj_hmotnosti": self._zdroj_hmotnosti(), "duvod": "; ".join(self._duvody_degraded()) or None,
+                    "porucha_sberu": "; ".join(self._poruchy_sberu()) or None}
         except Exception:
             LOG.exception("zjištění stavu collectoru selhalo")
             return {"ok": ok, "heartbeat_age_s": round(hb_age)}
 
+    def _poruchy_sberu(self) -> list[str]:
+        """Poruchy sběru a synchronizace – to, co znamenalo 'degraded' do 0.19.2 (atribut porucha_sberu,
+        prázdný seznam = sběr v pořádku). Zvlášť od tisků bez hmotnosti: 'degraded' kvůli nim trvá dny
+        a porucha sběru, která přijde mezitím, stav entity nezmění – dohled „collector tiskárny neběží“
+        proto hlídá i tenhle atribut, ne jen přechod stavu. Texty jsou stálé, bez měnících se čísel."""
+        ted = time.monotonic()
+        if ted - self._hb >= HEARTBEAT_MAX_S:
+            return ["plánovač stojí"]
+        if self.live:
+            return ["tiskárna déle než 5 min bez zprávy"] if self._ticho_s() > ZIVA_ZPRAVA_S else []
+        sync = self.sync
+        if sync and ((time.time() - sync.last_ok > SYNC_STOJI_S) if sync.last_ok else (ted - self._start_mono > SYNC_GRACE_S)):
+            return ["sync historie déle než 60 min bez úspěchu"]
+        return []
+
+    def _duvody_degraded(self) -> list[str]:
+        """Proč je collector_status 'degraded' (atribut duvod; prázdný seznam = 'ok'): poruchy sběru
+        (_poruchy_sberu) a tisky bez hmotnosti. Atributy se publikují jen při změně."""
+        duvody = self._poruchy_sberu()
+        if self._bez_po_sobe:
+            duvody.append(f"tisků po sobě bez hmotnosti: {len(self._bez_po_sobe)} – odečty do Spoolmanu stojí")
+        return duvody
+
     def _stav_entity(self) -> str:
         """Stav entity collector_status podle provozu (M7b), ne podle watchdogu: 'degraded', když živá
         instance nemá od tiskárny zprávu > 5 min (ani do 5 min od začátku sběru), když instance jen
-        se synchronizací nemá úspěšný sync > 60 min (po startu se na první čeká 30 min), nebo když
-        stojí plánovač. Jinak 'ok'. Na 'degraded' čeká dohled „collector tiskárny neběží“."""
+        se synchronizací nemá úspěšný sync > 60 min (po startu se na první čeká 30 min), když stojí
+        plánovač, nebo když poslední vlastní tisky skončily bez hmotnosti (0.19.3 – odečty stojí).
+        Jinak 'ok'. Důvod je v atributu duvod, samotná porucha sběru v atributu porucha_sberu – na ten
+        (a na přechod do 'degraded') čeká dohled „collector tiskárny neběží“, tisky bez hmotnosti hlásí
+        dohled „odečty filamentu stojí“."""
         try:
-            ted = time.monotonic()
-            if ted - self._hb >= HEARTBEAT_MAX_S:
-                return "degraded"
-            if self.live:
-                return "degraded" if self._ticho_s() > ZIVA_ZPRAVA_S else "ok"
-            sync = self.sync
-            if sync:
-                if sync.last_ok:
-                    return "degraded" if time.time() - sync.last_ok > SYNC_STOJI_S else "ok"
-                return "degraded" if ted - self._start_mono > SYNC_GRACE_S else "ok"
-            return "ok"
+            return "degraded" if self._duvody_degraded() else "ok"
         except Exception:
             LOG.exception("zjištění stavu collectoru selhalo")
             return "degraded"
@@ -1611,6 +2036,12 @@ class Collector:
                 self._last_slots = now
                 self.publish_slots()
             self._publish_jinde()
+            # tisky bez hmotnosti: z DB po 5 min (import z druhé lokality řadu ukončí), notifikace se volá
+            # jen při změně textu nebo když se ji minule nepovedlo založit
+            if now - self._last_zdroj >= ZDROJ_KONTROLA_S:
+                self._last_zdroj = now
+                self._prepocitej_bez_hmotnosti()
+            self._obnov_notifikaci()
             self._publish_status()
             today = dt.datetime.fromtimestamp(now, self.tz).date()
             if self._last_daily != today and dt.datetime.fromtimestamp(now, self.tz).hour >= 3:

@@ -4,8 +4,14 @@
                 jen přesné jméno a tištěná deska, u cloud tisku ho vyvrátí čerstvá cloud hodnota
 2. `cloud_ha`   entity ha-bambulab (print_weight/print_length) – hodnota z Bambu cloudu; živá jen
                 čerstvá a nepřevzatá z předchozího tisku, nikdy u kalibrace a tisku přes LAN
-3. `ams_remain` rozdíl `remain` % × hmotnost cívky – jen Bambu RFID cívky (rozlišení 1 % ≈ 10 g)
-4. `none`
+3. `ams_remain` rozdíl `remain` % × hmotnost cívky – jen cívky s RFID (nenulové tag_uid nebo tray_uuid;
+                rozlišení 1 % ≈ 10 g). U cívky bez RFID může `remain` do tiskárny zapisovat Špulkař
+                (set_filament_weight) – jeho změna není spotřeba tisku
+4. `none`       u vlastního dokončeného tisku je to problém, ne tichý stav: collector ho hlásí (WARNING,
+                collector_status degraded, notifikace v HA)
+
+Zdraví zdroje 3MF (úspěchy a selhání stahování) drží `FilamentResolver.zdravi`; k FTP tiskárny je
+resolver šetrný – po MAX_CHYB_SPOJENI selháních spojení u jednoho tisku to zkusí už jen jednou na konci.
 
 U nedokončených tisků se plán (1/2) násobí postupem (`mc_percent/100`) a označí jako odhad;
 pokud je k dispozici měření `ams_remain` s Δ ≥ 2 %, má přednost (je to skutečná změna).
@@ -14,6 +20,7 @@ stejně. Ruční hodnota (`manual_override`, příkaz settled) se nikdy nepřepi
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -22,7 +29,7 @@ from pathlib import Path
 
 from . import threemf
 from .spoolman import GONE
-from .util import je_systemova, je_vlastni, material_group
+from .util import je_systemova, je_vlastni, je_void, material_group
 
 LOG = logging.getLogger("filament")
 EXTERNAL_SLOT_IDS = {254, 255}
@@ -34,6 +41,17 @@ KONTROLA_3MF_OD_S = 10          # 3MF se s cloudem porovnává, jen když se clo
 KONTROLA_3MF_USAZENA_S = 30     # …a hodnota je stará aspoň 30 s (ha-bambulab ji po startu ještě přepisuje z FTP)
 KONTROLA_3MF_ODCHYLKA = (1.0, 0.05)   # 3MF nesedí, když se od cloudu liší o víc než max(1 g; 5 %)
 MAX_CHYB_SPOOLMANU = 50         # kolik posledních nevyřiditelných zápisů (smazaná cívka) držet pro spoolman_pending
+MAX_POKUSU_3MF = 6              # nejvýš tolik stažení 3MF na session (soubor se na USB objeví až po startu tisku)
+# Tiskárna má limit FTP spojení na jednu IP a dělí ho s ha-bambulab. Když se k FTP nejde připojit
+# (421 / WRONG_VERSION_NUMBER, timeout handshaku, přihlášení), po tolika selháních u jednoho tisku se
+# přestane a zkusí se to už jen jednou na jeho konci. Do 0.19.2 šlo všech 6 pokusů do zaseknutého serveru.
+MAX_CHYB_SPOJENI = 2
+# Doúčtování starého tisku (resolve_missing): 3MF stažený až teď se použije, jen když jeho predikce sedí
+# na dobu tisku, kterou na začátku hlásila tiskárna – na max(10 min; 20 %). Pod stejným jménem bývá novější slicing.
+# Když predikci není s čím porovnat, soubor se v hromadném běhu nepoužije vůbec (kód 'neoverene').
+PREDIKCE_ODCHYLKA = (600, 0.20)
+ZDRAVI_META = "zdroj_3mf"       # meta DB: stav zdraví zdroje 3MF (jen lokální, do syncu nejde)
+CERSTVY_KONEC_S = 3600          # chybějící 3MF je selhání zdroje jen u tisku, který skončil nejdéle před hodinou
 
 
 def _barva(c) -> str:
@@ -56,6 +74,12 @@ def _radky_stejne(nove: list[dict], ulozene: list[dict]) -> bool:
             if n.get(k, _VYCHOZI_RADKU.get(k)) != u.get(k):
                 return False
     return True
+
+
+def _ma_rfid(tray: dict) -> bool:
+    """Cívka s RFID čipem (Bambu): tiskárna u ní hlásí nenulové tag_uid nebo tray_uuid. Jen u takové
+    je `remain` měření AMS. U cívky bez čipu je to ručně zadaná hodnota (Špulkař, Bambu Studio)."""
+    return any(str(tray.get(k) or "").strip("0 ") for k in ("tag_uid", "tray_uuid"))
 
 
 def _trays(session: dict, key: str) -> list[dict]:
@@ -81,6 +105,27 @@ class FilamentResolver:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._attempts: dict[str, int] = {}
+        self._chyby_spojeni: dict[str, int] = {}   # session → kolikrát se k FTP nešlo připojit (MAX_CHYB_SPOJENI)
+        self._konec_zkusen: set[str] = set()       # session, u kterých už proběhl jeden pokus na konci tisku
+        # session → (kód, popis) posledního pokusu o 3MF: 'ok', 'mismatch', 'predikce' nebo kód z threemf.Chyba3MF.
+        # Čte ho hromadné doúčtování (resolve_missing) – podle něj skládá výsledek a po chybě spojení končí.
+        self.vysledek_3mf: dict[str, tuple[str, str]] = {}
+        # Výsledky stažení sdílené po dobu jednoho hromadného běhu (spolecne_stazeni): (jméno úlohy, gcode_file)
+        # → Vysledek3MF. Mimo běh None – každý resolve stahuje sám.
+        self._stazene: dict[tuple[str, str], threemf.Vysledek3MF] | None = None
+        # cívka → čas posledního zápisu spotřeby do Spoolmanu touhle instancí. Lokální soubor vedle cache 3MF
+        # (ne DB: meta i tabulky se porovnávají a přenášejí mezi lokalitami), ať to přežije restart add-onu.
+        self._zapisy_soubor = self.cache_dir / "spoolman_zapisy.json"
+        self._zapisy: dict[int, float] = {}
+        try:
+            self._zapisy = {int(k): float(v) for k, v in json.loads(self._zapisy_soubor.read_text()).items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        self.zdravi = threemf.Zdravi3MF()
+        try:
+            self.zdravi.nacti(json.loads(self.db.get_meta(f"{ZDRAVI_META}_{self.serial}") or "{}"))
+        except (ValueError, TypeError):
+            pass
         # Session, jejíž 3MF k tisku nesedí ('mismatch'). Stav v DB přepisuje upsert ze stavového
         # automatu (Session.to_row), takže si ho resolver pamatuje i sám – jinak by se soubor stahoval
         # a zamítal pořád dokola. Vynuluje ho refetch_3mf (zapomen_3mf).
@@ -102,9 +147,112 @@ class FilamentResolver:
         return bool(zmeny)
 
     def zapomen_3mf(self, sid: str):
-        """Další resolve zkusí 3MF znovu od začátku (tlačítko Načíst 3MF)."""
+        """Další resolve zkusí 3MF znovu od začátku (tlačítko Načíst 3MF, resolve_missing)."""
         self._attempts.pop(sid, None)
+        self._chyby_spojeni.pop(sid, None)
+        self._konec_zkusen.discard(sid)
+        self.vysledek_3mf.pop(sid, None)
         self._nesedi.discard(sid)
+
+    def posledni_zapis(self, spool_id: int) -> float:
+        """Kdy tahle instance naposledy zapsala do Spoolmanu spotřebu cívky (epocha; 0 = neznámo).
+
+        Spoolman historii nevede, jen last_used – podle tohohle se pozná, že novější zápis na cívce není
+        od add-onu (collector._cizi_zapis: vážení nebo ruční odečet během výpadku, doúčtování by bylo
+        podruhé). Eviduje se od 0.19.3 v souboru vedle cache 3MF; pro starší zápisy a zápisy druhé lokality
+        rozhoduje deník odečtů (poslední tisk s odečtem z cívky)."""
+        return self._zapisy.get(spool_id, 0.0)
+
+    def _zapis_do_spoolmanu(self, spool_id: int):
+        self._zapisy[spool_id] = time.time()
+        try:
+            tmp = self._zapisy_soubor.with_suffix(".tmp")
+            tmp.write_text(json.dumps({str(k): v for k, v in self._zapisy.items()}))
+            tmp.replace(self._zapisy_soubor)
+        except OSError as e:
+            LOG.debug("čas zápisu do Spoolmanu se nepodařilo uložit: %s", e)
+
+    def pokusy_vycerpany(self, sid: str) -> bool:
+        """Další resolve téhle session už 3MF z tiskárny stahovat nebude (limit pokusů, nebo MAX_CHYB_SPOJENI
+        selhání spojení a pokus na konci tisku už proběhl). Limity drží paměť do restartu add-onu; vynuluje
+        je zapomen_3mf (refetch_3mf, resolve_missing)."""
+        return (self._attempts.get(sid, 0) >= MAX_POKUSU_3MF
+                or self._chyby_spojeni.get(sid, 0) >= MAX_CHYB_SPOJENI) and sid in self._konec_zkusen
+
+    def pokusu_3mf(self, sid: str) -> int:
+        """Kolikrát se pro session sáhlo na FTP tiskárny (od startu add-onu nebo od zapomen_3mf)."""
+        return self._attempts.get(sid, 0)
+
+    @contextlib.contextmanager
+    def spolecne_stazeni(self):
+        """Po dobu bloku (jeden běh resolve_missing) se výsledek stažení 3MF drží podle jména úlohy a desky
+        a tisky téhož souboru ho sdílejí – 5 tisků stejného modelu bylo 5 spojení a 5 stažení téhož souboru
+        z FTP, které se právě vzpamatovalo. Chyba spojení se nedrží (běh po ní stejně končí)."""
+        self._stazene = {}
+        try:
+            yield
+        finally:
+            self._stazene = None
+
+    @staticmethod
+    def _kod_vysledku(status: str, chyba: threemf.Chyba3MF | None) -> tuple[str, str]:
+        if status in ("ok", "mismatch") or chyba is None:
+            return status, ""
+        return chyba.kod, chyba.text
+
+    def _zaznamenej_3mf(self, session: dict, status: str, chyba: threemf.Chyba3MF | None, konec: bool):
+        """Výsledek jednoho stažení 3MF do zdraví zdroje (self.zdravi) a do limitu pokusů na tisk.
+
+        - 'ok' a 'mismatch' = FTP funguje a soubor se přečetl → úspěch zdroje.
+        - Chyba spojení (threemf.CHYBY_SPOJENI) = selhání vždy; počítá se do MAX_CHYB_SPOJENI.
+        - Soubor na tiskárně není nebo nejde přečíst: u běžícího tisku je to běžné (nahrává se až po
+          startu, zkouší se znovu) – jen INFO a stav zdroje se nemění. Selhání je to až na konci tisku,
+          a ne u systémové úlohy ani prázdné přípravné session (ty 3MF nemají nikdy), ani u starého
+          tisku přepočítávaného dodatečně (resolve, resolve_missing) – soubor mezitím mohl z USB zmizet
+          a o zdraví zdroje pro nové tisky to nic neříká.
+        - Výsledek bez důvodu (podvržený fetch_plate v testech) se nepočítá.
+        """
+        sid, ted = session["id"], time.time()
+        uloha = session.get("subtask_name") or sid[-8:]
+        self.vysledek_3mf[sid] = self._kod_vysledku(status, chyba)
+        if status in ("ok", "mismatch"):
+            self.zdravi.uspech(ted)
+        elif chyba is None:
+            return
+        else:
+            if chyba.kod in threemf.CHYBY_SPOJENI:
+                self._chyby_spojeni[sid] = self._chyby_spojeni.get(sid, 0) + 1
+                self.zdravi.selhani(chyba, ted, uloha)
+            elif konec and not je_void(session) and ted - (session.get("ended_ts") or ted) < CERSTVY_KONEC_S:
+                self.zdravi.selhani(chyba, ted, uloha)
+            else:
+                LOG.info("3MF úlohy %s zatím není: %s", uloha, chyba.text)
+                return
+        try:
+            self.db.set_meta(f"{ZDRAVI_META}_{self.serial}", json.dumps(self.zdravi.jako_dict(), ensure_ascii=False))
+        except Exception as e:  # stav zdraví není kritický – výpočet spotřeby kvůli němu nesmí spadnout
+            LOG.debug("uložení zdraví zdroje 3MF: %s", e)
+
+    def selhalo_spojeni(self, sid: str) -> bool:
+        """Skončil poslední pokus o 3MF téhle session chybou spojení s FTP tiskárny?"""
+        return (self.vysledek_3mf.get(sid) or ("", ""))[0] in threemf.CHYBY_SPOJENI
+
+    @staticmethod
+    def _3mf_nesedi_na_predikci(session: dict, plate: threemf.PlateInfo) -> tuple[str, str] | None:
+        """Sedí 3MF stažený dlouho po tisku na tisk? Porovná predikci sliceru s dobou tisku, kterou na
+        začátku hlásila tiskárna (predicted_source 'printer'). None = sedí. Jinak (kód, popis):
+        'predikce' = nesedí, 'neoverene' = není s čím porovnat (tiskárna dobu tisku nehlásila, nebo ji 3MF
+        nenese) – ani takový soubor se v hromadném běhu nepoužije, jméno úlohy samo cizí slicing nevyloučí
+        (sonda revize: 3MF s 500 g pod stejným jménem se odečetl celý)."""
+        tisk, soubor = session.get("predicted_s"), plate.prediction_s
+        if session.get("predicted_source") != "printer" or not tisk:
+            return "neoverene", "dobu tisku z tiskárny session nemá – 3MF není s čím porovnat"
+        if not soubor:
+            return "neoverene", "3MF nenese predikci doby tisku – není s čím porovnat"
+        min_s, podil = PREDIKCE_ODCHYLKA
+        if abs(tisk - soubor) <= max(min_s, podil * tisk):
+            return None
+        return "predikce", f"predikce 3MF {soubor // 60} min, tiskárna na začátku tisku hlásila {tisk // 60} min"
 
     def vrat_stav_3mf(self, sid: str, puvodni: dict):
         """Neúspěšný refetch uzavřené session: vrátit původní stav 3MF (status, cesta, čas stažení)
@@ -122,17 +270,26 @@ class FilamentResolver:
         return self.cache_dir / f"{session['fingerprint']}.xml"
 
     # --- zdroje ------------------------------------------------------------------
-    def _from_3mf(self, session: dict, zapsat_neuspech: bool = True) -> threemf.PlateInfo | None:
+    def _from_3mf(self, session: dict, zapsat_neuspech: bool = True, konec: bool = False,
+                  overit_predikci: bool = False, nanecisto: bool = False) -> threemf.PlateInfo | None:
         """zapsat_neuspech=False (refetch uzavřené session): výsledek stažení, které nevrátilo 'ok', jde
-        jen do předaného slovníku, ne do DB – o návratu původního stavu rozhoduje volající."""
+        jen do předaného slovníku, ne do DB – o návratu původního stavu rozhoduje volající.
+
+        konec=True: přepočet po konci tisku. Session, která už pokusy vyčerpala (MAX_POKUSU_3MF, nebo
+        MAX_CHYB_SPOJENI selhání spojení), dostane ještě jeden – jediný – pokus.
+        overit_predikci=True (resolve_missing): stažený 3MF, jehož predikce nesedí na tisk nebo ji není
+        s čím porovnat, se nepoužije a session se nezmění (_3mf_nesedi_na_predikci).
+        nanecisto=True (náhled doúčtování): nic se nezapíše – ani stav 3MF do DB, ani cache na disk, ani
+        'mismatch' do paměti resolveru. Zdraví zdroje a limity pokusů se vedou jako vždy (spojení proběhlo)."""
         sid = session["id"]
         if session.get("threemf_status") == "mismatch" or sid in self._nesedi:
             # 3MF k tisku nesedí (chybí v něm tištěná deska, nebo ho vyvrátila čerstvá cloud hodnota).
             # Je to konečný stav jako 'ok': cache ani FTP se už nezkouší.
-            self._nesedi.add(sid)
-            if session.get("threemf_status") != "mismatch":
-                self.db.update_session(sid, threemf_status="mismatch")
-                session["threemf_status"] = "mismatch"
+            if not nanecisto:
+                self._nesedi.add(sid)
+                if session.get("threemf_status") != "mismatch":
+                    self.db.update_session(sid, threemf_status="mismatch")
+            session["threemf_status"] = "mismatch"
             return None
         cache = self.cache_3mf(session)
         if cache.exists():
@@ -141,19 +298,48 @@ class FilamentResolver:
             plate = next((p for p in plates if p.index == want), plates[0] if plates else None)
             if plate and session.get("threemf_status") != "ok":
                 # jen proti DB: refetch posílá status vynulovaný v předaném řádku a 'ok' v DB už bývá
-                self._zapis_zmeny(session["id"], threemf_status="ok")
+                if not nanecisto:
+                    self._zapis_zmeny(session["id"], threemf_status="ok")
                 session["threemf_status"] = "ok"
             return plate
         if session.get("threemf_status") == "ok":
             return None
-        if self._attempts.get(session["id"], 0) >= 6 or not session.get("subtask_name"):
+        if not session.get("subtask_name"):
             return None
-        self._attempts[session["id"]] = self._attempts.get(session["id"], 0) + 1
         host = self.host or self.printer.host
         if not host:
             return None          # tiskárna teď není v dosahu této instance – 3MF zkusit příště
-        status, plate, path = threemf.fetch_plate(host, self.printer.access_code,
-                                                  session["subtask_name"], session.get("gcode_file") or "")
+        pokusu = self._attempts.get(sid, 0)
+        if pokusu >= MAX_POKUSU_3MF or self._chyby_spojeni.get(sid, 0) >= MAX_CHYB_SPOJENI:
+            # vyčerpáno: další spojení na FTP tiskárny už jen jednou, na konci tisku
+            if not konec or sid in self._konec_zkusen:
+                return None
+        if konec:
+            self._konec_zkusen.add(sid)
+        klic = (session["subtask_name"], session.get("gcode_file") or "")
+        vysledek = self._stazene.get(klic) if self._stazene is not None else None
+        if vysledek is None:
+            self._attempts[sid] = pokusu + 1
+            vysledek = threemf.fetch_plate(host, self.printer.access_code, *klic)
+            status, plate, path = vysledek
+            chyba = getattr(vysledek, "chyba", None)
+            self._zaznamenej_3mf(session, status, chyba, konec)
+            if self._stazene is not None and not (chyba and chyba.kod in threemf.CHYBY_SPOJENI):
+                self._stazene[klic] = vysledek
+        else:
+            # týž soubor už v tomhle hromadném běhu jiný tisk stáhl – žádné další spojení, zdraví zdroje beze změny
+            status, plate, path = vysledek
+            self.vysledek_3mf[sid] = self._kod_vysledku(status, getattr(vysledek, "chyba", None))
+        if overit_predikci and status == "ok" and plate:
+            nesedi = self._3mf_nesedi_na_predikci(session, plate)
+            if nesedi:
+                # nic nezapisovat: session zůstane bez hmotnosti a rozhodne obsluha (resolve:<id> nebo set_plan)
+                LOG.warning("session %s: 3MF %s se nepoužije – %s", sid[-8:], path, nesedi[1])
+                self.vysledek_3mf[sid] = nesedi
+                return None
+        if nanecisto:
+            session.update(threemf_status=status, threemf_path=path)
+            return plate
         if status == "ok" or zapsat_neuspech:
             self.db.update_session(session["id"], threemf_status=status, threemf_path=path,
                                    threemf_fetched_ts=int(time.time()))
@@ -161,10 +347,12 @@ class FilamentResolver:
         if status == "mismatch":
             self._nesedi.add(sid)
         if status == "ok" and plate:
-            # uložit surové XML pro pozdější přepočty (USB může být odpojen)
+            # uložit surové XML pro pozdější přepočty (USB může být odpojen). fetch_plate ho přibalí
+            # k desce – druhé stažení (další spojení na FTP) jen u výsledku, který ho nenese.
             try:
-                ftp = threemf.PrinterFTP(host, self.printer.access_code)
-                xml = ftp.read_slice_info(path)
+                xml = getattr(plate, "xml", None)
+                if not xml:
+                    xml = threemf.PrinterFTP(host, self.printer.access_code).read_slice_info(path)
                 if xml:
                     cache.write_bytes(xml)
             except Exception as e:  # cache není kritická
@@ -461,6 +649,64 @@ class FilamentResolver:
                  session["id"][-8:], r.get("color_hex"), t["tray_global"] + 1)
         return rows
 
+    def _paruj_podle_poradi(self, rows: list[dict], session: dict, trays_start: list[dict],
+                            plate: threemf.PlateInfo | None) -> list[dict]:
+        """Víc nespárovaných filamentů přiřadí slotům podle pořadí, v jakém je tiskárna brala.
+
+        Projekty z MakerWorldu nesou autorovy barvy (#FFFF00, #0EC5FA), AMS má Generic PLA s vlastními
+        (#FFF144, #46A8F9) – podle barvy se nespáruje nic a nic se neodečte (12. 10. 2026 M4RSF17W,
+        16. 10. M522SQ63 a M52HX4MS, vše dohledáno ručně). Pořadí slotů je v úsecích session
+        (tray_spans, první výskyt slotu), pořadí filamentů v layer_filament_lists 3MF (první vrstva).
+        Přiřadí se jen jednoznačný případ: stejný počet filamentů s nenulovou spotřebou a slotů
+        s úsekem ≥ 2 %, žádné dva filamenty se stejnou první vrstvou, stejný materiál a už spárované
+        filamenty (podle barvy) musí na své pozici sedět. Jinak řádky zůstanou `unmapped`.
+        """
+        nesparovane = [r for r in rows if r.get("tray_global") is None and (r.get("used_g") or 0) > 0]
+        if len(nesparovane) < 2 or not plate or not plate.prvni_vrstva:
+            return rows
+        spans = session.get("tray_spans")
+        if isinstance(spans, str):
+            try:
+                spans = json.loads(spans)
+            except ValueError:
+                spans = None
+        if not spans:
+            return rows
+        konec = (session.get("last_percent") or 100) / 100.0
+        trvani: dict[int, float] = {}
+        prvni: dict[int, int] = {}
+        for i, sp in enumerate(spans):
+            od = (sp.get("from_pct") or 0) / 100.0
+            do = (spans[i + 1].get("from_pct") or 0) / 100.0 if i + 1 < len(spans) else konec
+            if do > od:
+                trvani[sp["tray"]] = trvani.get(sp["tray"], 0.0) + (do - od)
+                prvni.setdefault(sp["tray"], i)
+        sloty = sorted((t for t, d in trvani.items() if d >= 0.02), key=prvni.__getitem__)
+        filamenty = [r for r in rows if (r.get("used_g") or 0) > 0]
+        if any(r.get("filament_idx") not in plate.prvni_vrstva for r in filamenty):
+            return rows          # řádek bez filamentu z 3MF (cloud, ruční plán bez desky) – pořadí neznámé
+        filamenty.sort(key=lambda r: plate.prvni_vrstva[r["filament_idx"]])
+        vrstvy = [plate.prvni_vrstva[r["filament_idx"]] for r in filamenty]
+        if len(filamenty) != len(sloty) or len(set(vrstvy)) != len(vrstvy):
+            return rows
+        by_global = {t["tray_global"]: t for t in trays_start}
+        for r, slot in zip(filamenty, sloty):
+            if r.get("tray_global") is not None:
+                if r["tray_global"] != slot:
+                    return rows          # pořadí odporuje spárování podle barvy – radši nehádat
+                continue
+            t = by_global.get(slot)
+            if not t or material_group(t.get("tray_type")) != material_group(r.get("material")):
+                return rows
+        for r, slot in zip(filamenty, sloty):
+            if r.get("tray_global") is None:
+                t = by_global[slot]
+                r.update(tray_global=slot, ams_id=t.get("ams_id"), tray_id=t.get("tray_id"),
+                         tray_info_idx=t.get("info_idx"), mapping_source="poradi_useku")
+                LOG.info("session %s: filament %s (%.2f g) přiřazen slotu %d podle pořadí úseků",
+                         session["id"][-8:], r.get("color_hex"), r.get("used_g") or 0, slot + 1)
+        return rows
+
     def _rozdel_podle_slotu(self, rows: list[dict], session: dict, trays_start: list[dict]) -> list[dict]:
         """Spotřebu rozdělí mezi sloty se STEJNÝM filamentem, pokud AMS během tisku přepnul cívku.
 
@@ -557,11 +803,18 @@ class FilamentResolver:
         return nove
 
     def _from_remain(self, session: dict) -> list[dict]:
+        """Spotřeba z rozdílu `remain` mezi začátkem a koncem tisku – jen u slotů s RFID cívkou.
+
+        U cívky bez RFID tiskárna `remain` sama neměří (hlásí −1). Nenulová hodnota tam je jen to, co do
+        tiskárny někdo zapsal (Špulkař přes set_filament_weight, Bambu Studio) – přepsání během tisku
+        by se počítalo jako spotřeba a ve Spoolmanu by vznikla druhá pravda."""
         start = {t["tray_global"]: t for t in _trays(session, "trays_start")}
         rows = []
         for t in _trays(session, "trays_end"):
             s = start.get(t["tray_global"])
             if not s or s.get("remain", -1) < 0 or t.get("remain", -1) < 0 or not s.get("tray_weight"):
+                continue
+            if not (_ma_rfid(s) and _ma_rfid(t)):
                 continue
             if s.get("tray_uuid") and t.get("tray_uuid") and s["tray_uuid"] != t["tray_uuid"]:
                 continue  # jiná cívka, rozdíl nedává smysl
@@ -633,8 +886,107 @@ class FilamentResolver:
         LOG.info("začátek session %s upřesněn z cloudu: %s", session["id"][-8:], st["state"])
         return ts
 
+    @staticmethod
+    def _postup(session: dict, final: bool) -> tuple[float, float, bool]:
+        """Jakou část plánu tisk spotřeboval: (postup pro výpočet spotřeby, postup podle procent tiskárny,
+        dokončeno v pořádku)."""
+        result = session.get("result")
+        finished_ok = final and result == "success"
+        progress = (session.get("last_percent") or 0) / 100.0
+        live_progress = progress
+        if not final:
+            progress = 1.0  # v přehledu u běžícího tisku hlásíme plán celé úlohy (označený jako odhad)
+        elif finished_ok:
+            progress = 1.0  # dokončený tisk spotřeboval celý plán, i kdyby poslední zpráva hlásila 99 %
+        elif progress <= 0:
+            # Bez procent se postup odhadne z vrstev – ale jen u tisku, který opravdu tiskl, a jen
+            # z platného čísla vrstvy. Tiskárna hlásí vrstvu minulého tisku ještě několik sekund
+            # po startu RUNNING (27. 9. 2026 vrstva 662 osm sekund): přípravná session nahrazená
+            # skutečnou, session „lost" nebo zrušení v první minutě by z ní spočítaly fantomový
+            # „postup" (25. 9. 2026 vrstva 935 proti 28 vrstvám kostičky dala 1 269 g, 26. 9. vrstva
+            # 3/215 tisku, který ještě nezačal). Proto jen zrušený/selhaný tisk, který běžel
+            # v RUNNING aspoň minutu – skutečný tisk drží 0 % i šest minut, než začne tisknout.
+            # Bez času startu se počítá, že neběžel vůbec. Vrstva vyšší než počet vrstev tisku je
+            # z jiného tisku → tenhle nespotřeboval nic.
+            vrstva, vrstev = session.get("last_layer") or 0, session.get("total_layers") or 0
+            konec, start = session.get("ended_ts"), session.get("print_started_ts")
+            beh = konec - start if konec and start else 0
+            if result in ("failed", "cancelled") and beh >= MIN_PRINT_FOR_LAYERS_S and 0 < vrstva <= vrstev:
+                progress = vrstva / vrstev
+            else:
+                progress = 0.0
+        return max(0.0, min(1.0, progress)), live_progress, finished_ok   # víc než celý plán se spotřebovat nedá
+
+    def _radky_z_3mf(self, session: dict, plate: threemf.PlateInfo, progress: float, finished_ok: bool,
+                     trays_start: list[dict]) -> list[dict]:
+        """Řádky spotřeby z desky 3MF (× postup), každý filament spárovaný se slotem (_map)."""
+        single = len(plate.filaments) == 1
+        rows = []
+        for f in plate.filaments:
+            tray, mapping = self._map(f, trays_start, session.get("tray_now_start"), single)
+            rows.append(self._row(tray, used_g=f.used_g * progress, used_m=f.used_m * progress,
+                                  source="3mf" if finished_ok else "estimate", is_estimate=0 if finished_ok else 1,
+                                  mapping=mapping, filament_idx=f.idx, material=f.type or (tray or {}).get("tray_type"),
+                                  color=f.color, tray_info_idx=f.tray_info_idx))
+        return rows
+
+    def _prirad_civku(self, r: dict, session: dict, prev: dict, hlidat: bool, trays_by_global: dict):
+        """Řádku spotřeby se slotem najde cívku ve Spoolmanu (spool_id, cena). Lokální deník osazení slotů
+        má přednost – ví, co bylo ve slotu v době tisku, i když se přiřazení ve Spoolmanu mezitím změnilo."""
+        tag = (trays_by_global.get(r["tray_global"]) or {}).get("tray_uuid") or ""
+        journal = self.db.slot_spool_at(self.serial, r["tray_global"], session.get("started_ts") or 0) if self.serial else None
+        sp = None
+        if journal and journal.get("spool_id"):
+            sp = next((x for x in self.spoolman.spools(include_archived=True) if x["id"] == journal["spool_id"]), None)
+        elif journal:
+            # ve slotu je cívka, kterou Spoolman ještě nezná – raději neodečítat vůbec, než
+            # strhnout spotřebu z předchozí cívky vedené ve Spoolmanu
+            LOG.debug("slot %s: cívka bez ID ve Spoolmanu (%s), odečet čeká", r["tray_global"], journal.get("label"))
+            r["spool_id"] = None
+        elif hlidat and prev.get("spool_id"):
+            # Uzavřený tisk, pro jehož dobu deník nic nemá, si nechá cívku, ze které se už odečítal
+            # (jen s aktuální cenou). Dnešní přiřazení slotu ve Spoolmanu o minulém tisku nic neví:
+            # příkaz nebo fronta by jinak odečet přestěhovaly na cívku, která je ve slotu teď (offline
+            # brána, replay Haciendy: resolve:M2E879EX z 13. 9. přesunul 6,04 g z #18 na #23 koupenou
+            # 25. 9.). Jinou cívku určí jen deník – set_slot s časem tisku.
+            sp = next((x for x in self.spoolman.spools(include_archived=True) if x["id"] == prev["spool_id"]), None)
+        else:
+            sp = self.spoolman.spool_for_tray(r["tray_global"], tag)
+        if sp:
+            r["spool_id"] = sp["id"]
+            r["spool_price_per_kg"] = self.spoolman.price_per_kg(sp)
+
+    def nahled(self, session: dict) -> list[dict] | None:
+        """Náhled doúčtování uzavřené session bez spotřeby (resolve_missing …:nanecisto).
+
+        3MF se z tiskárny stáhne a řádky spotřeby se spočítají stejně jako v resolve(final=True,
+        overit_predikci=True) – deska, postup, párování se sloty, cívky podle deníku slotů – ale nic se
+        nezapíše: ani do DB, ani do cache, ani do Spoolmanu (jen GET). Vrátí řádky (used_g, tray_global,
+        spool_id – None = cívka neurčena, neodečetlo by se), nebo None, když 3MF není nebo se nepoužije
+        (důvod je ve vysledek_3mf). Volat pod zámkem resolve jako každý přepočet."""
+        session = dict(session)
+        plate = self._from_3mf(session, konec=True, overit_predikci=True, nanecisto=True)
+        if not (plate and plate.filaments):
+            return None
+        trays_start = _trays(session, "trays_start")
+        progress, _, finished_ok = self._postup(session, True)
+        rows = self._radky_z_3mf(session, plate, progress, finished_ok, trays_start)
+        rows = self._paruj_podle_poradi(rows, session, trays_start, plate)
+        rows = self._doparuj_podle_useku(rows, session, trays_start)
+        rows = self._rozdel_podle_slotu(rows, session, trays_start)
+        remain_rows = self._from_remain(session)
+        if remain_rows and session.get("result") != "success" and sum(r["used_g"] for r in remain_rows) >= 20:
+            rows = remain_rows
+        trays_by_global = {t["tray_global"]: t for t in trays_start}
+        usable = bool(self.spoolman and self.spoolman.enabled and self.spoolman.reachable is not False)
+        for r in rows:
+            r["spool_id"] = r["spool_price_per_kg"] = None
+            if usable and r["tray_global"] is not None and self.spoolman.reachable is not False:
+                self._prirad_civku(r, session, {}, True, trays_by_global)
+        return rows
+
     def resolve(self, session: dict, final: bool, allow_live: bool = False, bez_spoolmanu: bool = False,
-                rucni_plan: bool = True, refetch: bool = False) -> dict | None:
+                rucni_plan: bool = True, refetch: bool = False, overit_predikci: bool = False) -> dict | None:
         """Spočítá a uloží spotřebu. Vrátí shrnutí (g, m, source, is_estimate) nebo None.
 
         Pořadí zdrojů: manual_override (nic se nepřepočítává) → ruční plán (set_plan) → 3MF →
@@ -661,6 +1013,9 @@ class FilamentResolver:
         refetch=True (refetch_3mf uzavřené session): stažení 3MF, které nevrátí 'ok', se do DB nezapíše
         – výsledek je jen v předaném slovníku (threemf_status). Session se tak nezmění ani na chvíli
         (export a publish_stats neberou _resolve_lock) a updated_ts se neposune.
+
+        overit_predikci=True (resolve_missing): 3MF stažený až teď se použije, jen když jeho predikce sedí
+        na dobu tisku hlášenou tiskárnou (viz _from_3mf).
         """
         ulozena = self.db.get_session(session["id"])
         if not je_vlastni(ulozena or session, self.instance):
@@ -682,31 +1037,7 @@ class FilamentResolver:
             self.fix_start_from_cloud(session)
         trays_start = _trays(session, "trays_start")
         result = session.get("result")
-        finished_ok = final and result == "success"
-        progress = (session.get("last_percent") or 0) / 100.0
-        live_progress = progress
-        if not final:
-            progress = 1.0  # v přehledu u běžícího tisku hlásíme plán celé úlohy (označený jako odhad)
-        elif finished_ok:
-            progress = 1.0  # dokončený tisk spotřeboval celý plán, i kdyby poslední zpráva hlásila 99 %
-        elif progress <= 0:
-            # Bez procent se postup odhadne z vrstev – ale jen u tisku, který opravdu tiskl, a jen
-            # z platného čísla vrstvy. Tiskárna hlásí vrstvu minulého tisku ještě několik sekund
-            # po startu RUNNING (27. 9. 2026 vrstva 662 osm sekund): přípravná session nahrazená
-            # skutečnou, session „lost" nebo zrušení v první minutě by z ní spočítaly fantomový
-            # „postup" (25. 9. 2026 vrstva 935 proti 28 vrstvám kostičky dala 1 269 g, 26. 9. vrstva
-            # 3/215 tisku, který ještě nezačal). Proto jen zrušený/selhaný tisk, který běžel
-            # v RUNNING aspoň minutu – skutečný tisk drží 0 % i šest minut, než začne tisknout.
-            # Bez času startu se počítá, že neběžel vůbec. Vrstva vyšší než počet vrstev tisku je
-            # z jiného tisku → tenhle nespotřeboval nic.
-            vrstva, vrstev = session.get("last_layer") or 0, session.get("total_layers") or 0
-            konec, start = session.get("ended_ts"), session.get("print_started_ts")
-            beh = konec - start if konec and start else 0
-            if result in ("failed", "cancelled") and beh >= MIN_PRINT_FOR_LAYERS_S and 0 < vrstva <= vrstev:
-                progress = vrstva / vrstev
-            else:
-                progress = 0.0
-        progress = max(0.0, min(1.0, progress))   # víc než celý plán se spotřebovat nedá
+        progress, live_progress, finished_ok = self._postup(session, final)
 
         rows: list[dict] = []
         source, is_est = "none", 0
@@ -722,15 +1053,18 @@ class FilamentResolver:
         # další tisk se zastaralým plánem). Bez automatického plánu (jen AMS, nebo nic) → None.
         obnovit_plan = not rucni_plan and session.get("manual_plan_g") is not None
         plan_auto: tuple[float | None, float | None] = (None, None)
+        deska_poradi = None          # deska 3MF, podle jejíhož pořadí filamentů se párují nespárované řádky
         if manual is not None:
             # Ruční plán (set_plan) má přednost před 3MF, cloudem i AMS a nikdy nestahuje 3MF: soubor
             # stažený až teď bývá cizí nebo novější (simulace S11 odečetla ASA cívku, ze které tisk nešel).
             manual_m = session.get("manual_plan_m")
             rows, deska = self._z_rucniho_planu(session, float(manual), manual_m, progress, finished_ok, trays_start)
+            deska_poradi = deska
             source, is_est = "manual", 0 if finished_ok else 1
             self._zapis_zmeny(session["id"], **self._plan_z_rucniho(session, float(manual), manual_m, deska))
         else:
-            plate = self._from_3mf(session, zapsat_neuspech=not refetch)
+            plate = self._from_3mf(session, zapsat_neuspech=not refetch, konec=final,
+                                   overit_predikci=overit_predikci)
             zive = None
             if plate and plate.filaments and allow_live and session.get("print_type") == "cloud" and not je_systemova(session):
                 zive = self._zivy_cloud()
@@ -747,19 +1081,14 @@ class FilamentResolver:
                                                "beze změny (špatný 3MF se opravuje přes set_plan)")
                 return None
             if plate and plate.filaments:
-                single = len(plate.filaments) == 1
-                for f in plate.filaments:
-                    tray, mapping = self._map(f, trays_start, session.get("tray_now_start"), single)
-                    rows.append(self._row(tray, used_g=f.used_g * progress, used_m=f.used_m * progress,
-                                          source="3mf" if finished_ok else "estimate", is_estimate=0 if finished_ok else 1,
-                                          mapping=mapping, filament_idx=f.idx, material=f.type or (tray or {}).get("tray_type"),
-                                          color=f.color, tray_info_idx=f.tray_info_idx))
+                rows = self._radky_z_3mf(session, plate, progress, finished_ok, trays_start)
                 self._zapis_zmeny(session["id"], plan_weight_g=plate.weight_g or sum(f.used_g for f in plate.filaments),
                                   plan_length_m=sum(f.used_m for f in plate.filaments), plan_prediction_s=plate.prediction_s,
                                   predicted_s=plate.prediction_s or session.get("predicted_s"),
                                   predicted_source="3mf" if plate.prediction_s else session.get("predicted_source"))
                 source, is_est = ("3mf", 0) if finished_ok else ("estimate", 1)
                 obnovit_plan = False
+                deska_poradi = plate
             else:
                 w, l = self._hmotnost_z_cloudu(session, allow_live, zive)
                 if w is not None:
@@ -770,6 +1099,7 @@ class FilamentResolver:
                                           mapping="tray_now" if tray else "unmapped"))
                     source, is_est = ("cloud_ha", 0) if finished_ok else ("estimate", 1)
 
+        rows = self._paruj_podle_poradi(rows, session, trays_start, deska_poradi)
         rows = self._doparuj_podle_useku(rows, session, trays_start)
         rows = self._rozdel_podle_slotu(rows, session, trays_start)
         if manual is not None:
@@ -817,28 +1147,7 @@ class FilamentResolver:
             usable = usable and self.spoolman.reachable is not False
             if not usable or r["tray_global"] is None:
                 continue
-            tag = (trays_by_global.get(r["tray_global"]) or {}).get("tray_uuid") or ""
-            journal = self.db.slot_spool_at(self.serial, r["tray_global"], session.get("started_ts") or 0) if self.serial else None
-            sp = None
-            if journal and journal.get("spool_id"):
-                sp = next((x for x in self.spoolman.spools(include_archived=True) if x["id"] == journal["spool_id"]), None)
-            elif journal:
-                # ve slotu je cívka, kterou Spoolman ještě nezná – raději neodečítat vůbec, než
-                # strhnout spotřebu z předchozí cívky vedené ve Spoolmanu
-                LOG.debug("slot %s: cívka bez ID ve Spoolmanu (%s), odečet čeká", r["tray_global"], journal.get("label"))
-                r["spool_id"] = None
-            elif hlidat and prev.get("spool_id"):
-                # Uzavřený tisk, pro jehož dobu deník nic nemá, si nechá cívku, ze které se už odečítal
-                # (jen s aktuální cenou). Dnešní přiřazení slotu ve Spoolmanu o minulém tisku nic neví:
-                # příkaz nebo fronta by jinak odečet přestěhovaly na cívku, která je ve slotu teď (offline
-                # brána, replay Haciendy: resolve:M2E879EX z 13. 9. přesunul 6,04 g z #18 na #23 koupenou
-                # 25. 9.). Jinou cívku určí jen deník – set_slot s časem tisku.
-                sp = next((x for x in self.spoolman.spools(include_archived=True) if x["id"] == prev["spool_id"]), None)
-            else:
-                sp = self.spoolman.spool_for_tray(r["tray_global"], tag)
-            if sp:
-                r["spool_id"] = sp["id"]
-                r["spool_price_per_kg"] = self.spoolman.price_per_kg(sp)
+            self._prirad_civku(r, session, prev, hlidat, trays_by_global)
         usable = usable and self.spoolman.reachable is not False
 
         if bez_spoolmanu:
@@ -899,6 +1208,8 @@ class FilamentResolver:
                     zmena = self.spoolman.use(sid, delta)
                 if zmena == GONE:           # smazaná cívka: vyřízeno, jen se to ukáže v chybách fronty
                     self._civka_chybi(session, sid, delta)
+                elif zmena is True:
+                    self._zapis_do_spoolmanu(sid)
                 provedeno[sid] = target if zmena else done
                 if zmena is True and odesla:
                     LOG.info("session %s: cívce #%s vráceno %.1f g (tisk z ní nakonec nešel)",

@@ -46,6 +46,7 @@ class Tray:
     tray_weight: int = 0
     total_len: int = 0
     tray_uuid: str = ""
+    tag_uid: str = ""           # RFID čip cívky; samé nuly nebo prázdné = cívka bez RFID (filament._ma_rfid)
 
     @property
     def tray_global(self) -> int:
@@ -109,7 +110,7 @@ class Snapshot:
                                   sub_brands=t.get("tray_sub_brands") or "", color=color_hex(t.get("tray_color") or t.get("cols")),
                                   info_idx=t.get("tray_info_idx") or "", remain=to_int(t.get("remain"), -1),
                                   tray_weight=to_int(t.get("tray_weight"), 0), total_len=to_int(t.get("total_len"), 0),
-                                  tray_uuid=t.get("tray_uuid") or ""))
+                                  tray_uuid=t.get("tray_uuid") or "", tag_uid=t.get("tag_uid") or ""))
         for t in (p.get("vir_slot") or []) + ([p["vt_tray"]] if isinstance(p.get("vt_tray"), dict) else []):
             if t.get("tray_type"):
                 trays.append(Tray(ams_id=to_int(t.get("id"), 255), tray_id=0, tray_type=t.get("tray_type") or "",
