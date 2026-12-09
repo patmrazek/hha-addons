@@ -60,6 +60,23 @@ def _barva(c) -> str:
     return (c or "").strip().lstrip("#").upper()[:6]
 
 
+# Párování podle nejbližší barvy: vzdálenost v RGB (0–441). #161616 × #000000 = 38, #E8701A × #F98C36 = 43,
+# #FFFF00 × #FFF144 = 69; černá × tmavě modrá #000080 = 128 už ne.
+BLIZKA_BARVA_MAX = 80
+BLIZKA_BARVA_ODSTUP = 40
+
+
+def _vzdalenost_barev(a, b) -> float | None:
+    """Vzdálenost dvou barev v RGB, None když některá chybí nebo není čitelná."""
+    a, b = _barva(a), _barva(b)
+    if len(a) != 6 or len(b) != 6:
+        return None
+    try:
+        return sum((int(a[i:i + 2], 16) - int(b[i:i + 2], 16)) ** 2 for i in (0, 2, 4)) ** 0.5
+    except ValueError:
+        return None
+
+
 # Výchozí hodnoty sloupců session_filaments pro klíče, které řádek z resolveru nemá (vratka, …).
 _VYCHOZI_RADKU = {"spool_deducted_g": 0, "is_estimate": 0}
 
@@ -649,6 +666,51 @@ class FilamentResolver:
                  session["id"][-8:], r.get("color_hex"), t["tray_global"] + 1)
         return rows
 
+    def _paruj_podle_blizke_barvy(self, rows: list[dict], session: dict, trays_start: list[dict]) -> list[dict]:
+        """Nespárované filamenty přiřadí slotům, ze kterých tiskárna tiskla, podle nejbližší barvy.
+
+        Vlastní projekty nesou barvy profilu ve sliceru (#161616 černá, #E8701A oranžová), AMS má
+        Generic PLA s barvou cívky (#000000, #F98C36) – přesná shoda barvy nenastane. Pořadí úseků
+        nepomůže, když druhá barva tvoří zlomek tisku (rozhraní podpor: 1,9 g z 60 g, úseky pod 2 %):
+        7. a 8. 12. 2026 tak M98Q2ST2 a M99D86KZ skončily i s 3MF „bez cívky“ a neodečetlo se nic.
+
+        Kandidáti jsou jen sloty z úseků session (tray_spans, i krátké), stejné skupiny materiálu
+        a nezabrané už spárovaným filamentem. Přiřadí se jen jednoznačný případ: každý filament má
+        právě jeden slot do vzdálenosti BLIZKA_BARVA_MAX, ten je o BLIZKA_BARVA_ODSTUP bližší než
+        kterýkoli jiný kandidát a žádné dva filamenty nechtějí tentýž slot. Jinak zůstane `unmapped`.
+        """
+        nesparovane = [r for r in rows if r.get("tray_global") is None and (r.get("used_g") or 0) > 0]
+        spans = session.get("tray_spans")
+        if isinstance(spans, str):
+            try:
+                spans = json.loads(spans)
+            except ValueError:
+                spans = None
+        if not nesparovane or not spans:
+            return rows
+        by_global = {t["tray_global"]: t for t in trays_start}
+        obsazene = {r["tray_global"] for r in rows if r.get("tray_global") is not None}
+        pouzite = [t for t in dict.fromkeys(sp.get("tray") for sp in spans) if t in by_global and t not in obsazene]
+        volba: dict[int, int] = {}          # index řádku v nesparovane → slot
+        for i, r in enumerate(nesparovane):
+            vzd = sorted((d, t) for t in pouzite
+                         if material_group(by_global[t].get("tray_type")) == material_group(r.get("material"))
+                         and (d := _vzdalenost_barev(r.get("color_hex"), by_global[t].get("color"))) is not None)
+            if not vzd or vzd[0][0] > BLIZKA_BARVA_MAX:
+                return rows
+            if len(vzd) > 1 and vzd[1][0] - vzd[0][0] < BLIZKA_BARVA_ODSTUP:
+                return rows
+            volba[i] = vzd[0][1]
+        if len(set(volba.values())) != len(volba):
+            return rows
+        for i, r in enumerate(nesparovane):
+            t = by_global[volba[i]]
+            r.update(tray_global=t["tray_global"], ams_id=t.get("ams_id"), tray_id=t.get("tray_id"),
+                     tray_info_idx=t.get("info_idx"), mapping_source="blizka_barva")
+            LOG.info("session %s: filament %s (%.2f g) přiřazen slotu %d podle nejbližší barvy (%s)",
+                     session["id"][-8:], r.get("color_hex"), r.get("used_g") or 0, t["tray_global"] + 1, t.get("color"))
+        return rows
+
     def _paruj_podle_poradi(self, rows: list[dict], session: dict, trays_start: list[dict],
                             plate: threemf.PlateInfo | None) -> list[dict]:
         """Víc nespárovaných filamentů přiřadí slotům podle pořadí, v jakém je tiskárna brala.
@@ -972,6 +1034,7 @@ class FilamentResolver:
         progress, _, finished_ok = self._postup(session, True)
         rows = self._radky_z_3mf(session, plate, progress, finished_ok, trays_start)
         rows = self._paruj_podle_poradi(rows, session, trays_start, plate)
+        rows = self._paruj_podle_blizke_barvy(rows, session, trays_start)
         rows = self._doparuj_podle_useku(rows, session, trays_start)
         rows = self._rozdel_podle_slotu(rows, session, trays_start)
         remain_rows = self._from_remain(session)
@@ -1100,6 +1163,7 @@ class FilamentResolver:
                     source, is_est = ("cloud_ha", 0) if finished_ok else ("estimate", 1)
 
         rows = self._paruj_podle_poradi(rows, session, trays_start, deska_poradi)
+        rows = self._paruj_podle_blizke_barvy(rows, session, trays_start)
         rows = self._doparuj_podle_useku(rows, session, trays_start)
         rows = self._rozdel_podle_slotu(rows, session, trays_start)
         if manual is not None:

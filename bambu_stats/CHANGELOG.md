@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.19.4 - 2026-12-09
+
+Vícebarevný tisk z vlastního projektu se odečte, i když barvy projektu nesedí přesně na barvy slotů.
+7. a 8. 12. 2026 měly tisky M98Q2ST2 a M99D86KZ v 3MF černou `#161616` a oranžovou `#E8701A`, AMS hlásil
+`#000000` a `#F98C36`. Oranžová (rozhraní podpor, 1,9 g z 60 g) zabrala pod 2 % tisku, takže nepomohlo pořadí
+úseků ani vylučovací metoda – tisk měl 3MF, ale „žádnou cívku“ a ze Spoolmanu se neodečetlo nic.
+
+- Nový krok párování `blizka_barva` (mezi pořadím úseků a vylučovací metodou): nespárovaný filament dostane
+  slot, ze kterého tiskárna prokazatelně tiskla (úseky session, i krátké), se stejnou skupinou materiálu
+  a nejbližší barvou. Jen jednoznačně: vzdálenost v RGB nejvýš 80, druhý nejbližší kandidát aspoň o 40 dál,
+  žádné dva filamenty na jeden slot. Jinak řádky zůstávají `unmapped` jako dřív.
+- Bez změny schématu DB. Číslo 0.19.4 je tímhle obsazené – nouzový rollback na kód 0.18.2 by musel dostat 0.19.5+.
+
 ## 0.19.3 - 2026-12-09
 
 Výpadek zdroje hmotnosti se už nesmí tiše ztratit. Od 17. 11. do 9. 12. 2026 stály Pod Harfou odečty do
